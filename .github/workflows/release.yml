@@ -3,12 +3,21 @@ name: Native releases
 on:
   push:
     tags: ['v*']
-  pull_request:
 
 permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
+
   build:
     strategy:
       matrix:
@@ -27,7 +36,6 @@ jobs:
       - run: cargo build --release --locked
       - run: sh tests/install.sh target/release/ccr
       - name: Check release version
-        if: github.ref_type == 'tag'
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(target/release/ccr --version)" = "ccr ${GITHUB_REF_NAME#v}"
@@ -40,7 +48,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'jonasrohw/ccr'
-    needs: build
+    needs: [audit, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
