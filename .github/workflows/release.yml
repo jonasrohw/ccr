@@ -1,0 +1,73 @@
+name: Native releases
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
+
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, asset: ccr-macos-arm64 }
+          - { runner: macos-15-intel, asset: ccr-macos-x86_64 }
+          - { runner: ubuntu-22.04, asset: ccr-linux-x86_64 }
+          - { runner: ubuntu-22.04-arm, asset: ccr-linux-arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: sh tests/install.sh target/release/ccr
+      - name: Check release version
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(target/release/ccr --version)" = "ccr ${GITHUB_REF_NAME#v}"
+      - run: cp target/release/ccr "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'jonasrohw/ccr'
+    needs: [audit, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: ccr-*
+          path: dist
+          merge-multiple: true
+      - name: Publish binaries and installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp install.sh dist/
+          cd dist
+          sha256sum ccr-linux-{arm64,x86_64} ccr-macos-{arm64,x86_64} install.sh > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "ccr $GITHUB_REF_NAME" \
+            --notes 'Install with `curl -fsSL https://github.com/jonasrohw/ccr/releases/latest/download/install.sh | sh` or run `ccr update`.' \
+            ccr-* install.sh SHA256SUMS
