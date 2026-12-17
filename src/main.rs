@@ -34,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install the latest binary from jonasrohw/ccr in place.
+    Update,
     /// Resume a session directly by id, skipping the picker
     /// (the CLI equivalent of selecting it in the TUI).
     Resume {
@@ -72,6 +74,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => launch_picker(),
+        Some(Command::Update) => update(),
         Some(Command::Resume { id, force }) => run_resume(&id, force),
         Some(Command::List) => run_list(),
         Some(Command::Path { id }) => run_path(&id),
@@ -79,6 +82,17 @@ fn main() -> Result<()> {
         Some(Command::Export { id, format }) => run_export(&id, format),
         Some(Command::Stats) => run_stats(),
     }
+}
+
+fn update() -> Result<()> {
+    let status = std::process::Command::new("sh")
+        .args(["-c", include_str!("../install.sh"), "ccr update"])
+        .arg(std::env::current_exe()?.canonicalize()?)
+        .arg(env!("CARGO_PKG_VERSION"))
+        .status()
+        .context("could not start the ccr installer")?;
+    anyhow::ensure!(status.success(), "ccr update failed");
+    Ok(())
 }
 
 fn find_session_by_id(id: &str) -> Result<Session> {

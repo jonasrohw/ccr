@@ -5,9 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://crates.io/crates/ccr"><img src="https://img.shields.io/crates/v/ccr?style=flat-square&labelColor=black&color=orange" alt="crates.io"></a>
-  <a href="https://github.com/brevity1swos/ccr/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/brevity1swos/ccr/ci.yml?branch=main&style=flat-square&label=CI&labelColor=black" alt="CI"></a>
-  <a href="https://crates.io/crates/ccr"><img src="https://img.shields.io/crates/d/ccr?style=flat-square&labelColor=black" alt="Downloads"></a>
+  <a href="https://github.com/jonasrohw/ccr/releases/latest"><img src="https://img.shields.io/github/v/release/jonasrohw/ccr" alt="Latest release"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/crates/l/ccr?style=flat-square&labelColor=black" alt="License"></a>
   <a href="./Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.89-informational?style=flat-square&labelColor=black" alt="MSRV"></a>
 </p>
@@ -79,15 +77,21 @@ a second attachment:
 
 ## Install
 
-```sh
-cargo install ccr
-```
-
-Or from source:
+Install this fork on macOS or Linux (arm64 or x86_64) with curl and a POSIX shell.
 
 ```sh
-cargo install --path .
+curl -fsSL https://github.com/jonasrohw/ccr/releases/latest/download/install.sh | sh
 ```
+
+The installer checks SHA-256 and the version before moving the binary into
+`~/.local/bin`. Add that directory to your PATH or pass `CCR_INSTALL_DIR=/path/to/bin`
+to `sh`. Run `ccr update` to update the running executable in place.
+
+To build this fork from a checkout, run `cargo install --locked --path .`.
+
+To publish a release, bump the package version in `Cargo.toml` and `Cargo.lock`,
+then push the matching `vX.Y.Z` tag to `jonasrohw/ccr`. GitHub Actions tests all
+four builds before publishing the binaries, installer and checksums together.
 
 ## Use
 
@@ -254,8 +258,8 @@ Register it in `backends::all()` and sessions surface in the shared TUI with a
 
 ## Links
 
-- [crates.io/crates/ccr](https://crates.io/crates/ccr)
-- [docs.rs/ccr](https://docs.rs/ccr)
+- [Fork releases](https://github.com/jonasrohw/ccr/releases)
+- [Upstream ccr](https://github.com/brevity1swos/ccr)
 - [Changelog](./CHANGELOG.md)
 
 ## License
