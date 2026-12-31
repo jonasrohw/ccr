@@ -40,11 +40,15 @@ nickname is searched by `/` too.
 │     use exponential backoff capped…   │ msgs:    47                      │
 │   [gemini] cli-tool             3d    │ id:      a1b2c3d4-5e6f-…         │
 │     update the migration guide se…    │                                  │
-│   [claude] docs-site            1w    │ ── recent turns ──               │
-│     tighten the intro paragraph a…    │ ❯ user                           │
-│                                       │ the panic reproduces only when…  │
-│                                       │ ◆ asst                           │
-│                                       │ Let me add a None check in the…  │
+│   [claude] docs-site            1w    │ ── initial prompt ──             │
+│     tighten the intro paragraph a…    │ ❯ the API panics on empty input  │
+│                                       │                                  │
+│                                       │ ── recent turns ──               │
+│                                       │ ❯ the panic reproduces only when │
+│                                       │   the body is empty              │
+│                                       │                                  │
+│                                       │ ◆ Let me add a None check in the │
+│                                       │   request parser.                │
 └──────────────────────────────────────────────────────────────────────────┘
   ↑↓/jk · Enter resume · b bookmark · n nickname · / filter · ? help · q
 ```
@@ -85,7 +89,23 @@ curl -fsSL https://github.com/jonasrohw/ccr/releases/latest/download/install.sh 
 
 The installer checks SHA-256 and the version before moving the binary into
 `~/.local/bin`. Add that directory to your PATH or pass `CCR_INSTALL_DIR=/path/to/bin`
-to `sh`. Run `ccr update` to update the running executable in place.
+to `sh`.
+
+Starting with 0.4.1, the installed picker and session commands check this
+fork for a newer release before each interactive launch. When one is available,
+`ccr` shows both versions and asks `Update now? [y/N]`.
+
+- **Yes** downloads the version shown, verifies its SHA-256 and version, and
+  runs the same command with the new binary.
+- **No** or **Enter** continues with the installed version. The next interactive
+  launch checks again.
+
+Offline checks and failed downloads leave the current command usable. No
+session data is sent to GitHub. Pipes, redirected input or output, help,
+version output and Cargo's build directory skip the check.
+
+Use `ccr update` to install directly, including when upgrading from 0.3.1
+or 0.4.0. Set `CCR_NO_AUTO_UPDATE=1` to skip the startup check.
 
 To build this fork from a checkout, run `cargo install --locked --path .`.
 
@@ -146,11 +166,12 @@ sessions mentioning both terms. `Enter` applies and returns to the list,
 `Esc` clears the query; pressing `/` again keeps the current query so it
 can be refined. The bar shows the match count while a query is active.
 
-Keyword search covers each session's **full history**: the conversation
-text is indexed by a background thread right after startup (the picker itself
-still opens instantly from the tail-window scan), so for the first moments a
-content match may cover only recent turns, filling in as the index completes
-(the search bar says so while it warms up).
+Keyword search covers every user and assistant message of each session, with no
+length limit. Tool calls and their output are not searched. The text is kept in
+an index at `~/.ccr/index.db`, so a launch only reads what the tools wrote since
+the last one; the first launch reads every session once. To measure it on your
+own sessions, run
+`cargo test --release bench_search -- --ignored --nocapture`.
 
 On `Enter`, `ccr` runs a live-check first: `pgrep` prefilters processes that
 mention the id, then only those carrying it as a resume argument
@@ -194,6 +215,8 @@ it where its tool stored it (`~/.claude/projects/...`, `~/.codex/sessions/...`,
 | `CCR_ANTIGRAVITY_DIR` | Full path to Antigravity CLI's `~/.gemini/antigravity-cli` root |
 | `CCR_BOOKMARKS_FILE`  | Override the `~/.ccr/bookmarks.json` location              |
 | `CCR_NICKNAMES_FILE`  | Override the `~/.ccr/nicknames.json` location              |
+| `CCR_INDEX_FILE`      | Override the `~/.ccr/index.db` location                    |
+| `CCR_NO_AUTO_UPDATE`  | Set to skip the startup release check and prompt          |
 
 ## How it works
 
@@ -229,11 +252,14 @@ For each session `ccr` extracts:
   list shows what you were working on most recently, not how the chat opened)
 - `last_activity` — most recent turn timestamp (drives the sort and the `● live` flag)
 - `message_count` — user + assistant turns only
-- `preview` — last 6 turns, rendered in the right pane
+- first prompt and the last 12 turns, rendered in the right pane (as many as fit,
+  newest always visible)
 
-Read-only at rest. `ccr` never touches your session files. The only state it
-writes is `~/.ccr/bookmarks.json` (when you press `b`) and
-`~/.ccr/nicknames.json` (when you press `n`). Both are plain JSON.
+`ccr` never modifies your session files. It stores local session data in
+`~/.ccr/bookmarks.json` (when you press `b`), `~/.ccr/nicknames.json`
+(when you press `n`), and `~/.ccr/index.db`. The index holds a copy of your
+conversation text, readable only by you. Sessions you delete leave it on the next
+launch, and the file itself can be deleted at any time.
 
 ## Adding a backend
 
@@ -242,7 +268,7 @@ A backend is any type that implements:
 ```rust
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
-    fn scan(&self) -> Result<Vec<Session>>;
+    fn scan(&self, index: &Index) -> Result<Vec<Session>>;
     fn resume(&self, s: &Session) -> std::process::Command;
     fn open_with_prompt(&self, cwd: &Path, prompt: &str) -> std::process::Command;
     fn all_turns(&self, s: &Session) -> Result<Vec<Turn>>;  // for ccr export

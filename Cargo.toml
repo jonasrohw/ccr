@@ -1,6 +1,6 @@
 [package]
 name = "ccr"
-version = "0.3.1"
+version = "0.4.1"
 publish = false
 edition = "2024"
 rust-version = "1.89"
@@ -30,6 +30,8 @@ anyhow = "1"
 dirs = "5"
 clap = { version = "4", features = ["derive"] }
 rayon = "1"
+memchr = "2"
+unicode-width = "0.2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 [profile.release]

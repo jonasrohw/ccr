@@ -118,18 +118,20 @@ dependencies = [
 
 [[package]]
 name = "ccr"
-version = "0.3.1"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "crossterm",
  "dirs",
+ "memchr",
  "ratatui",
  "rayon",
  "rusqlite",
  "serde",
  "serde_json",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
