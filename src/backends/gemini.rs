@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,10 +8,8 @@ use std::process::Command;
 use rayon::prelude::*;
 
 use crate::backends::Backend;
-use crate::session::{
-    PLACEHOLDER_TITLE, PREVIEW_TURNS, Role, Session, TITLE_MAX, Turn, append_searchable,
-};
-use crate::util::{is_possibly_live, truncate};
+use crate::index::{Index, stamp};
+use crate::session::{Role, Session, Turn};
 
 pub struct GeminiBackend;
 
@@ -55,7 +52,7 @@ impl Backend for GeminiBackend {
         Self::NAME
     }
 
-    fn scan(&self) -> Result<Vec<Session>> {
+    fn scan(&self, index: &Index) -> Result<Vec<Session>> {
         let root = Self::root()?;
         let tmp = root.join("tmp");
         if !tmp.exists() {
@@ -89,9 +86,13 @@ impl Backend for GeminiBackend {
                 work.push((p, cwd.clone()));
             }
         }
-        let out: Vec<Session> = work
+        let out = work
             .par_iter()
-            .filter_map(|(p, cwd)| parse_session(p, cwd.clone()).ok().flatten())
+            .filter_map(|(p, cwd)| {
+                let stamp = format!("{}:{}", stamp(p)?, cwd.display());
+                let read = || Ok(parse_session(p, cwd.clone())?.into_iter().collect());
+                index.cached(&p.to_string_lossy(), stamp, read).ok()?.pop()
+            })
             .collect();
         Ok(out)
     }
@@ -178,25 +179,17 @@ pub(crate) fn parse_session_from_json(
         return Ok(None);
     };
 
-    let ts_str = v
-        .get("lastUpdated")
-        .or_else(|| v.get("startTime"))
-        .and_then(|t| t.as_str());
-    let last_activity = ts_str
-        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-        .map(|dt| dt.with_timezone(&Local))
-        .unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap());
+    let mut s = Session::new(GeminiBackend::NAME, id, cwd, origin);
+    let time = v.get("lastUpdated").or_else(|| v.get("startTime"));
+    if let Some(t) = time.and_then(|t| t.as_str()) {
+        crate::jsonl::set_time(&mut s, t);
+    }
 
     let messages = v
         .get("messages")
         .and_then(|m| m.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut title: Option<String> = None;
-    let mut message_count = 0usize;
-    let mut turns: VecDeque<Turn> = VecDeque::with_capacity(PREVIEW_TURNS);
-    let mut searchable = String::new();
-
     for msg in &messages {
         let role_str = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let Some(role) = Role::parse(role_str) else {
@@ -207,31 +200,9 @@ pub(crate) fn parse_session_from_json(
         if text.trim().is_empty() {
             continue;
         }
-        message_count += 1;
-        if role == Role::User {
-            title = Some(truncate(&text, TITLE_MAX));
-        }
-        append_searchable(&mut searchable, &text);
-        if turns.len() == PREVIEW_TURNS {
-            turns.pop_front();
-        }
-        turns.push_back(Turn { role, text });
+        s.push(Turn { role, text }, true);
     }
-
-    let title = title.unwrap_or_else(|| PLACEHOLDER_TITLE.into());
-
-    Ok(Some(Session {
-        backend: GeminiBackend::NAME,
-        id,
-        cwd,
-        title,
-        last_activity,
-        message_count: Some(message_count),
-        preview: turns.into_iter().collect(),
-        possibly_live: is_possibly_live(last_activity),
-        origin,
-        searchable,
-    }))
+    Ok(Some(s))
 }
 
 fn extract_gemini_text(content: &Value) -> String {
@@ -276,7 +247,7 @@ mod tests {
         let s = parse(json).expect("session");
         assert_eq!(s.id, "abc-123");
         assert_eq!(s.title, "hello");
-        assert_eq!(s.message_count, Some(2));
+        assert_eq!(s.message_count, 2);
         assert_eq!(s.preview[0].role, Role::User);
         assert_eq!(s.preview[1].role, Role::Assistant);
         assert_eq!(s.backend, "gemini");
@@ -300,6 +271,6 @@ mod tests {
         }"#;
         let s = parse(json).expect("session");
         assert_eq!(s.title, "real");
-        assert_eq!(s.message_count, Some(1));
+        assert_eq!(s.message_count, 1);
     }
 }

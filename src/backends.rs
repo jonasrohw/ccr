@@ -3,8 +3,9 @@ use std::process::Command;
 
 use rayon::prelude::*;
 
-use crate::session::{Session, Turn, append_searchable};
-use crate::util::pgrep_session;
+use crate::index::Index;
+use crate::session::{Session, Turn};
+use crate::util::{is_possibly_live, pgrep_session};
 use std::path::Path;
 
 pub mod antigravity;
@@ -22,8 +23,9 @@ pub trait Backend: Send + Sync {
 
     /// Walk the tool's session store and return one `Session` per resumable
     /// conversation. Must not panic if the store is missing — return
-    /// `Ok(Vec::new())` for that case.
-    fn scan(&self) -> Result<Vec<Session>>;
+    /// `Ok(Vec::new())` for that case. Sessions `index` already knows and
+    /// whose store did not change must come from there.
+    fn scan(&self, index: &Index) -> Result<Vec<Session>>;
 
     /// Build (but do not spawn) the command that resumes the given session.
     /// The caller sets `cwd` expectations via `Command::current_dir`.
@@ -47,8 +49,7 @@ pub trait Backend: Send + Sync {
 
     /// All user + assistant turns from the session file at `origin`, in
     /// chronological order. Re-reads the file (not capped like
-    /// `Session.preview`). Used by `ccr export` and the full-history search
-    /// warm-up; takes a bare path so background threads need no `Session`.
+    /// `Session.preview`). Used by `ccr export` and "open in".
     fn all_turns_at(&self, origin: &Path) -> Result<Vec<Turn>>;
 
     /// Convenience wrapper over [`Backend::all_turns_at`].
@@ -64,24 +65,6 @@ pub trait Backend: Send + Sync {
     }
 }
 
-/// Full-history searchable text for one session file: every user + assistant
-/// turn, lowercased and capped exactly like the tail-window `Session.searchable`
-/// built during scan. Empty when the file is unreadable — callers should then
-/// fall back to the scan-time text rather than caching the empty result.
-///
-/// Reads and parses the whole file even when the cap binds sooner; a streaming
-/// early-exit would need a different `all_turns_at` contract and isn't worth it
-/// for a background warm-up.
-pub fn full_searchable(backend: &dyn Backend, origin: &Path) -> String {
-    let mut buf = String::new();
-    if let Ok(turns) = backend.all_turns_at(origin) {
-        for t in &turns {
-            append_searchable(&mut buf, &t.text);
-        }
-    }
-    buf
-}
-
 pub fn all() -> Vec<Box<dyn Backend>> {
     vec![
         Box::new(antigravity::AntigravityBackend),
@@ -94,16 +77,25 @@ pub fn all() -> Vec<Box<dyn Backend>> {
 
 /// Scan all backends in parallel, merge results sorted by last activity.
 pub fn scan_all(backends: &[Box<dyn Backend>]) -> Vec<Session> {
+    let index = Index::open();
     let mut out: Vec<Session> = backends
         .par_iter()
-        .flat_map(|b| match b.scan() {
-            Ok(sessions) => sessions,
+        .flat_map(|b| match b.scan(&index) {
+            Ok(mut sessions) => {
+                for s in &mut sessions {
+                    s.backend = b.name();
+                    s.possibly_live = is_possibly_live(s.last_activity);
+                }
+                sessions
+            }
             Err(e) => {
                 eprintln!("ccr: {} backend scan failed: {e}", b.name());
                 Vec::new()
             }
         })
         .collect();
+    // Another ccr may be writing; the next launch catches up.
+    let _ = index.save();
     out.sort_by_key(|s| std::cmp::Reverse(s.last_activity));
     out
 }

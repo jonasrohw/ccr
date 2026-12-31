@@ -13,22 +13,21 @@ use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backends::Backend;
-use crate::session::{
-    PLACEHOLDER_TITLE, PREVIEW_TURNS, Role, Session, TITLE_MAX, Turn, append_searchable,
-};
-use crate::util::{OPENCODE_SESSION_FLAGS, is_possibly_live, pgrep_session_flags, truncate};
+use crate::index::{Index, stamp_db};
+use crate::session::{Role, Session, Turn, UNKNOWN_CWD};
+use crate::util::{OPENCODE_SESSION_FLAGS, pgrep_session_flags};
 
 pub struct OpencodeBackend;
 
 /// Unique suffix for snapshot dirs — `scan` runs on multiple threads
-/// (`scan_all` + the TUI warm-up) and on rayon, so pid alone is not enough.
+/// (`scan_all`, on rayon) and in tests, so pid alone is not enough.
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl OpencodeBackend {
@@ -59,9 +58,13 @@ impl Backend for OpencodeBackend {
         Self::NAME
     }
 
-    fn scan(&self) -> Result<Vec<Session>> {
+    fn scan(&self, index: &Index) -> Result<Vec<Session>> {
         let dir = Self::data_dir()?;
-        scan_dir(&dir)
+        let db = dir.join("opencode.db");
+        match stamp_db(&db) {
+            Some(stamp) => index.cached(&db.to_string_lossy(), stamp, || scan_dir(&dir)),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// `opencode --session <id>` continues that session (creating it only if
@@ -116,10 +119,6 @@ impl Backend for OpencodeBackend {
 
     /// A bare path cannot say *which* session in the shared database to
     /// re-read, so the path-based re-read is unsupported for this backend.
-    /// It is only used by the TUI's background full-text warm-up, which is
-    /// pointless here anyway: the scan already reads the whole store in one
-    /// query, so `Session.searchable` carries the (capped) full history from
-    /// the start and there is nothing left to warm.
     fn all_turns_at(&self, _origin: &Path) -> Result<Vec<Turn>> {
         bail!("opencode sessions share one db; re-read via all_turns(&Session)")
     }
@@ -223,73 +222,21 @@ fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
     let mut out = Vec::new();
     for row in rows {
         let (id, directory, time_updated) = row.context("read session_v2 row")?;
-        let turns = turns_by_session.remove(&id).unwrap_or_default();
-        out.push(build_session(
-            &id,
-            &directory,
-            time_updated,
-            &turns,
-            db.clone(),
-        ));
+        let cwd = if directory.is_empty() {
+            UNKNOWN_CWD.into()
+        } else {
+            directory.into()
+        };
+        let mut s = Session::new(OpencodeBackend::NAME, id, cwd, db.clone());
+        if let Some(t) = Local.timestamp_millis_opt(time_updated).single() {
+            s.last_activity = t;
+        }
+        for turn in turns_by_session.remove(&s.id).unwrap_or_default() {
+            s.push(turn, true);
+        }
+        out.push(s);
     }
     Ok(out)
-}
-
-/// Assemble a `Session` from one `session_v2` row and its seq-ordered turns.
-fn build_session(
-    id: &str,
-    directory: &str,
-    time_updated_ms: i64,
-    turns: &[Turn],
-    origin: PathBuf,
-) -> Session {
-    let cwd = if directory.is_empty() {
-        PathBuf::from("(unknown)")
-    } else {
-        PathBuf::from(directory)
-    };
-    let title = turns
-        .iter()
-        .rev()
-        .find(|t| t.role == Role::User)
-        .map(|t| truncate(&t.text, TITLE_MAX))
-        .unwrap_or_else(|| PLACEHOLDER_TITLE.into());
-    let last_activity = Local
-        .timestamp_millis_opt(time_updated_ms)
-        .single()
-        .unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap());
-
-    let mut preview: VecDeque<Turn> = VecDeque::with_capacity(PREVIEW_TURNS);
-    // Newest-first so the SEARCHABLE_CAP keeps the most recent turns —
-    // the same "recent turns searchable" contract the file backends get
-    // from their tail-window scan. (There is no warm-up tier to backfill
-    // the older turns here; order inside the blob does not matter to the
-    // substring filter.)
-    let mut searchable = String::new();
-    for t in turns.iter().rev() {
-        append_searchable(&mut searchable, &t.text);
-    }
-    for t in turns {
-        if preview.len() == PREVIEW_TURNS {
-            preview.pop_front();
-        }
-        preview.push_back(t.clone());
-    }
-
-    Session {
-        backend: OpencodeBackend::NAME,
-        id: id.to_string(),
-        cwd,
-        title,
-        last_activity,
-        // The scan reads every message row anyway (one bounded query), so
-        // unlike the tail-window file backends the count is exact.
-        message_count: Some(turns.len()),
-        preview: preview.into_iter().collect(),
-        possibly_live: is_possibly_live(last_activity),
-        origin,
-        searchable,
-    }
 }
 
 /// One user/assistant message row → `Turn`. Skips rows whose role is
@@ -377,6 +324,7 @@ impl Drop for Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{PLACEHOLDER_TITLE, PREVIEW_TURNS};
     use serde_json::json;
 
     /// Minimal schema with the columns the backend reads (the real db has
@@ -483,7 +431,7 @@ mod tests {
         assert_eq!(s.id, "ses_a");
         assert_eq!(s.cwd, PathBuf::from("/Users/me/proj"));
         assert_eq!(s.title, "hello"); // last user message
-        assert_eq!(s.message_count, Some(2));
+        assert_eq!(s.message_count, 2);
         assert_eq!(s.preview.len(), 2);
         assert_eq!(
             s.last_activity.timestamp_millis(),
@@ -491,7 +439,7 @@ mod tests {
             "last_activity must come from session_v2.time_updated (ms)"
         );
         assert_eq!(s.origin, dir.join("opencode.db"));
-        assert!(s.searchable.contains("hi back"));
+        assert!(s.text.contains("hi back"));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -545,16 +493,16 @@ mod tests {
             ins_msg(&conn, "ses_x", "idle", 5, json!({ "text": "noise" }));
         }
         let s = one_session(&dir);
-        assert_eq!(s.message_count, Some(2));
+        assert_eq!(s.message_count, 2);
         assert_eq!(s.title, "what?");
         assert_eq!(s.preview[1].text, "part one\npart two");
-        assert!(!s.searchable.contains("noise"));
-        assert!(!s.searchable.contains("thinking hard"));
+        assert!(!s.text.contains("noise"));
+        assert!(!s.text.contains("thinking hard"));
         fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn long_history_capped_preview_and_newest_searchable() {
+    fn long_history_caps_only_the_preview() {
         let dir = temp_dir("long");
         {
             let conn = create_db(&dir);
@@ -564,17 +512,17 @@ mod tests {
             }
         }
         let s = one_session(&dir);
-        assert_eq!(s.message_count, Some(20));
+        assert_eq!(s.message_count, 20);
         assert_eq!(s.preview.len(), PREVIEW_TURNS);
         assert_eq!(s.preview.last().unwrap().text, "msg 19");
         assert_eq!(s.title, "msg 19");
-        assert!(s.searchable.contains("msg 19"));
-        assert!(s.searchable.contains("msg 0"));
+        assert!(s.text.contains("msg 19"));
+        assert!(s.text.contains("msg 0"));
         fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn searchable_keeps_newest_turns_when_cap_binds() {
+    fn very_long_history_is_searchable_at_both_ends() {
         let dir = temp_dir("cap");
         {
             let conn = create_db(&dir);
@@ -599,8 +547,8 @@ mod tests {
             );
         }
         let s = one_session(&dir);
-        assert!(s.searchable.contains("newestneedle"));
-        assert!(!s.searchable.contains("oldestneedle"));
+        assert!(s.text.contains("newestneedle"));
+        assert!(s.text.contains("oldestneedle"));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -614,7 +562,7 @@ mod tests {
         }
         let s = one_session(&dir);
         assert_eq!(s.title, PLACEHOLDER_TITLE);
-        assert_eq!(s.message_count, Some(1));
+        assert_eq!(s.message_count, 1);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -627,18 +575,7 @@ mod tests {
 
     #[test]
     fn resume_invocation_opens_session_in_cwd() {
-        let s = Session {
-            backend: "opencode",
-            id: "ses_r".into(),
-            cwd: PathBuf::from("/proj"),
-            title: "t".into(),
-            last_activity: Local::now(),
-            message_count: Some(1),
-            preview: Vec::new(),
-            possibly_live: false,
-            origin: PathBuf::from("<db>"),
-            searchable: String::new(),
-        };
+        let s = Session::new("opencode", "ses_r".into(), "/proj".into(), "<db>".into());
         let cmd = OpencodeBackend.resume(&s);
         assert_eq!(cmd.get_program(), "opencode");
         assert_eq!(

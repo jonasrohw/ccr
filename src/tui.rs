@@ -13,23 +13,20 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
-use crate::backends::{Backend, all, by_name, full_searchable};
+use crate::backends::{Backend, by_name};
 use crate::bookmarks;
+use crate::message;
 use crate::nicknames;
+use crate::search::Searcher;
 use crate::session::{Role, Session};
 use crate::util::{project_basename, relative_time, truncate};
 
 const PAGE_JUMP: i32 = 10;
 const PROJECT_COL_WIDTH: usize = 18;
-const PREVIEW_LINE_WIDTH: usize = 120;
+/// Lines an older turn may take in the preview; the newest one gets more.
 const PREVIEW_LINES_PER_TURN: usize = 8;
 
 fn dim<S: Into<std::borrow::Cow<'static, str>>>(s: S) -> Span<'static> {
@@ -88,50 +85,6 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// id → full-history searchable text, shared between the TUI loop (reads)
-/// and the warm-up thread (writes).
-type SearchCache = Arc<RwLock<HashMap<String, String>>>;
-
-/// Read every session's full conversation text into `cache` (id → lowercased,
-/// capped searchable). Runs on a background thread right after TUI startup so
-/// `/` searches full history without slowing the tail-window scan; sessions
-/// the warm-up hasn't reached yet fall back to their scan-time `searchable`.
-/// Empty results (unreadable file, no turns) are not cached so the fallback
-/// keeps working for them.
-/// Warm-up reads whole files; don't fan that out to every core the way the
-/// (cheap) tail-window scan does — a 64-core NFS login node would otherwise
-/// issue 64 concurrent full-file reads for a background nicety.
-const WARM_THREADS_MAX: usize = 8;
-
-fn warm_search_cache(
-    work: Vec<(String, &'static str, PathBuf)>,
-    cache: &SearchCache,
-    cancel: &AtomicBool,
-) {
-    let backends = all();
-    let warm_one = |(id, backend_name, origin): (String, &'static str, PathBuf)| {
-        if cancel.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(b) = by_name(&backends, backend_name) else {
-            return;
-        };
-        let full = full_searchable(b, &origin);
-        if !full.is_empty()
-            && let Ok(mut map) = cache.write()
-        {
-            map.insert(id, full);
-        }
-    };
-    match rayon::ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads().min(WARM_THREADS_MAX))
-        .build()
-    {
-        Ok(pool) => pool.install(|| work.into_par_iter().for_each(warm_one)),
-        Err(_) => work.into_par_iter().for_each(warm_one),
-    }
-}
-
 pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppAction> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -151,57 +104,13 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
     let mut mode = Mode::List;
     let mut bookmarked: HashSet<String> = bookmarks::load();
     let mut nicknames: HashMap<String, String> = nicknames::load();
-    let mut count_cache: HashMap<String, usize> = HashMap::new();
+    let mut searcher = Searcher::new(&sessions, &nicknames);
     // One-line feedback for transient actions (e.g. "yanked prompt via
     // pbcopy"), shown in the footer until the next key press.
     let mut status: Option<String> = None;
 
-    let search_cache: SearchCache = Arc::new(RwLock::new(HashMap::new()));
-    let warming = Arc::new(AtomicBool::new(true));
-    let cancel_warm = Arc::new(AtomicBool::new(false));
-    {
-        let work: Vec<(String, &'static str, PathBuf)> = sessions
-            .iter()
-            .map(|s| (s.id.clone(), s.backend, s.origin.clone()))
-            .collect();
-        let cache = Arc::clone(&search_cache);
-        let warming = Arc::clone(&warming);
-        let cancel = Arc::clone(&cancel_warm);
-        std::thread::spawn(move || {
-            // Clear `warming` even if a worker panic unwinds out of rayon —
-            // otherwise the UI would stay on the 250ms tick forever.
-            struct ClearOnDrop(Arc<AtomicBool>);
-            impl Drop for ClearOnDrop {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            let _clear = ClearOnDrop(warming);
-            warm_search_cache(work, &cache, &cancel);
-        });
-    }
-
     let result = loop {
-        // Snapshot BEFORE building `visible`: if the warm-up finishes after
-        // this frame's cache read, the snapshot still gates one more tick, so
-        // the next frame is built from the completed cache before the loop
-        // returns to blocking reads.
-        let was_warming = warming.load(Ordering::Acquire);
-        let visible: Vec<&Session> = {
-            // One read lock per frame; writers (warm-up threads) interleave
-            // between frames.
-            let cache = search_cache.read().ok();
-            sessions
-                .iter()
-                .filter(|s| {
-                    let full = cache
-                        .as_ref()
-                        .and_then(|m| m.get(&s.id))
-                        .map(String::as_str);
-                    matches_filter(s, &filter, &nicknames, full)
-                })
-                .collect()
-        };
+        let visible = searcher.search(&filter);
         match state.selected() {
             Some(sel) if sel >= visible.len() => state.select(if visible.is_empty() {
                 None
@@ -212,16 +121,6 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
             _ => {}
         }
 
-        let selected_count: Option<usize> =
-            state.selected().and_then(|i| visible.get(i)).map(|s| {
-                exact_count_for(&mut count_cache, &s.id, s.message_count, || {
-                    by_name(backends, s.backend)
-                        .and_then(|b| b.all_turns(s).ok())
-                        .map(|t| t.len())
-                        .unwrap_or(0)
-                })
-            });
-
         terminal.draw(|f| {
             ui(
                 f,
@@ -231,17 +130,10 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
                 &mode,
                 &bookmarked,
                 &nicknames,
-                selected_count,
                 status.as_deref(),
-                was_warming,
             )
         })?;
 
-        // While the warm-up runs, tick every 250ms so `/` results repaint as
-        // the cache fills; afterwards block on input as before.
-        if was_warming && !event::poll(Duration::from_millis(250))? {
-            continue;
-        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -286,6 +178,7 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
                     KeyCode::Esc => mode = Mode::List,
                     KeyCode::Enter => {
                         let _ = nicknames::set(&mut nicknames, &id, &next_buf);
+                        searcher.set_nicknames(&nicknames);
                         mode = Mode::List;
                     }
                     KeyCode::Backspace => {
@@ -450,46 +343,7 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
         }
     };
 
-    // Every exit path (quit, resume, view) stops the background warm-up —
-    // the resumed child shouldn't inherit full-store reads (NFS especially).
-    cancel_warm.store(true, Ordering::Release);
     Ok(result)
-}
-
-/// `full_text` is the warmed full-history searchable for this session when
-/// available. It EXTENDS the scan-time tail-window `s.searchable` rather than
-/// replacing it: for conversations longer than `SEARCHABLE_CAP` the full text
-/// is capped from the start (oldest turns kept) while `s.searchable` holds the
-/// newest turns — checking both keeps recent matches working on long sessions.
-///
-/// The query is space-separated keywords; EVERY keyword must match somewhere
-/// (AND), each in any field — so `claude panic` finds claude sessions about a
-/// panic, and `codex api retry` narrows codex sessions mentioning both terms.
-fn matches_filter(
-    s: &Session,
-    filter: &str,
-    nicknames: &HashMap<String, String>,
-    full_text: Option<&str>,
-) -> bool {
-    let keywords: Vec<String> = filter
-        .split_whitespace()
-        .map(|k| k.to_lowercase())
-        .collect();
-    if keywords.is_empty() {
-        return true;
-    }
-    let title = s.title.to_lowercase();
-    let cwd = s.cwd.to_string_lossy().to_lowercase();
-    let tool = s.backend.to_lowercase();
-    let nick = nicknames.get(&s.id).map(|n| n.to_lowercase());
-    keywords.iter().all(|k| {
-        title.contains(k)
-            || cwd.contains(k)
-            || tool.contains(k)
-            || s.searchable.contains(k)
-            || full_text.is_some_and(|t| t.contains(k))
-            || nick.as_deref().is_some_and(|n| n.contains(k))
-    })
 }
 
 fn move_sel(state: &mut ListState, visible: &[&Session], delta: i32) {
@@ -501,25 +355,6 @@ fn move_sel(state: &mut ListState, visible: &[&Session], delta: i32) {
     state.select(Some(new as usize));
 }
 
-/// Resolve a session's exact turn count: `Some(n)` short-circuits; otherwise
-/// compute via `yield_turns` once and memoize under `id`.
-fn exact_count_for(
-    cache: &mut HashMap<String, usize>,
-    id: &str,
-    known: Option<usize>,
-    yield_turns: impl FnOnce() -> usize,
-) -> usize {
-    if let Some(n) = known {
-        return n;
-    }
-    if let Some(&n) = cache.get(id) {
-        return n;
-    }
-    let n = yield_turns();
-    cache.insert(id.to_string(), n);
-    n
-}
-
 #[allow(clippy::too_many_arguments)]
 fn ui(
     f: &mut Frame,
@@ -529,9 +364,7 @@ fn ui(
     mode: &Mode,
     bookmarked: &HashSet<String>,
     nicknames: &HashMap<String, String>,
-    selected_count: Option<usize>,
     status: Option<&str>,
-    indexing: bool,
 ) {
     let size = f.area();
     let outer = Layout::default()
@@ -575,10 +408,9 @@ fn ui(
         filter,
         matches!(mode, Mode::Filter),
         sessions.len(),
-        indexing,
     );
     render_list(f, columns[0], sessions, state, bookmarked, nicknames);
-    render_preview(f, columns[1], sessions, state, nicknames, selected_count);
+    render_preview(f, columns[1], sessions, state, nicknames);
 
     let footer = if let Some(status) = status {
         Span::styled(format!(" {status} "), Style::default().fg(Color::Green))
@@ -607,7 +439,7 @@ fn ui(
             ),
         }
     };
-    f.render_widget(Paragraph::new(Line::from(footer)), outer[2]);
+    f.render_widget(Paragraph::new(Line::from(footer)), outer[3]);
 
     match mode {
         Mode::Confirm { session, pids } => render_confirm(f, size, session, pids),
@@ -626,14 +458,7 @@ fn ui(
 /// takes keystrokes and shows a cursor; unfocused it keeps showing the
 /// active query so it's obvious why the list is filtered. Keywords are
 /// space-separated; every one must match.
-fn render_search_bar(
-    f: &mut Frame,
-    area: Rect,
-    filter: &str,
-    focused: bool,
-    matches: usize,
-    indexing: bool,
-) {
+fn render_search_bar(f: &mut Frame, area: Rect, filter: &str, focused: bool, matches: usize) {
     let bar_style = if focused {
         Style::default()
             .fg(Color::Yellow)
@@ -670,14 +495,6 @@ fn render_search_bar(
             Style::default().fg(Color::Cyan),
         ));
     }
-    // While the background full-history warm-up is still running, content
-    // matches may be incomplete — say so instead of looking broken.
-    if indexing && !filter.is_empty() {
-        spans.push(Span::styled(
-            " · indexing full history…",
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -689,8 +506,27 @@ fn render_list(
     bookmarked: &HashSet<String>,
     nicknames: &HashMap<String, String>,
 ) {
+    // Only the rows on screen are built: that is most of the cost of a frame.
+    let height = area.height.saturating_sub(2) as usize;
+    let selected = state.selected().unwrap_or(0);
+    let mut first = state.offset().min(selected);
+    let rows = |s: &&Session| 2 + usize::from(nicknames.contains_key(&s.id));
+    let mut used: usize = sessions
+        .iter()
+        .take(selected + 1)
+        .skip(first)
+        .map(rows)
+        .sum();
+    while used > height && first < selected {
+        used -= rows(&sessions[first]);
+        first += 1;
+    }
+    *state.offset_mut() = first;
+
     let items: Vec<ListItem> = sessions
         .iter()
+        .skip(first)
+        .take(height / 2 + 1)
         .map(|s| {
             let project = project_basename(&s.cwd);
             let rel = relative_time(s.last_activity);
@@ -760,7 +596,8 @@ fn render_list(
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
-    f.render_stateful_widget(list, area, state);
+    let mut on_screen = ListState::default().with_selected(state.selected().map(|i| i - first));
+    f.render_stateful_widget(list, area, &mut on_screen);
 }
 
 fn render_preview(
@@ -769,7 +606,6 @@ fn render_preview(
     sessions: &[&Session],
     state: &ListState,
     nicknames: &HashMap<String, String>,
-    selected_count: Option<usize>,
 ) {
     let block = Block::default().borders(Borders::ALL).title(" Preview ");
     let inner = block.inner(area);
@@ -814,11 +650,7 @@ fn render_preview(
         ]),
         Line::from(vec![
             dim("msgs:   "),
-            Span::raw(
-                selected_count
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "…".into()),
-            ),
+            Span::raw(s.message_count.to_string()),
         ]),
         Line::from(vec![dim("id:     "), Span::raw(s.id.clone())]),
     ]);
@@ -829,25 +661,55 @@ fn render_preview(
             Style::default().fg(Color::Yellow),
         )));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(dim("── recent turns ──")));
+    let (width, height) = (inner.width as usize, inner.height as usize);
+    let turn = |t: Role, text: &str, max: usize| match t {
+        Role::User => message::render("❯ ", Color::Cyan, text, width, max),
+        Role::Assistant => message::render("◆ ", Color::Magenta, text, width, max),
+    };
 
-    for t in &s.preview {
-        let (tag, color) = match t.role {
-            Role::User => ("❯ user", Color::Cyan),
-            Role::Assistant => ("◆ asst", Color::Magenta),
-        };
+    if !s.first_prompt.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            tag,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        )));
-        for raw in t.text.lines().take(PREVIEW_LINES_PER_TURN) {
-            lines.push(Line::from(Span::raw(truncate(raw, PREVIEW_LINE_WIDTH))));
-        }
+        lines.push(Line::from(dim("── initial prompt ──")));
+        let max = (height.saturating_sub(lines.len()) / 3).clamp(2, 12);
+        lines.extend(turn(Role::User, &s.first_prompt, max));
     }
 
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    // A short conversation still has its first prompt among the recent turns.
+    let mut turns = s.preview.as_slice();
+    if let Some((first, rest)) = turns.split_first()
+        && first.role == Role::User
+        && first.text == s.first_prompt
+    {
+        turns = rest;
+    }
+    // Newest first, until the pane is full, so the latest is always visible.
+    let mut room = height.saturating_sub(lines.len() + 2);
+    let mut blocks = Vec::new();
+    for t in turns.iter().rev() {
+        if room == 0 {
+            break;
+        }
+        let max = match (blocks.is_empty(), turns.len()) {
+            (true, 1) => room,
+            (true, _) => (room * 2 / 3).max(1),
+            _ => PREVIEW_LINES_PER_TURN.min(room),
+        };
+        let block = turn(t.role, &t.text, max);
+        room = room.saturating_sub(block.len() + 1);
+        blocks.push(block);
+    }
+    if !blocks.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(dim("── recent turns ──")));
+    }
+    for (i, block) in blocks.into_iter().rev().enumerate() {
+        if i > 0 {
+            lines.push(Line::from(""));
+        }
+        lines.extend(block);
+    }
+
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -1099,26 +961,66 @@ fn render_help(f: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Local;
-    use std::path::PathBuf;
+    use ratatui::backend::TestBackend;
 
-    fn sess(title: &str, cwd: &str, backend: &'static str) -> Session {
-        Session {
-            backend,
-            id: "x".into(),
-            cwd: PathBuf::from(cwd),
-            title: title.into(),
-            last_activity: Local::now(),
-            message_count: Some(0),
-            preview: Vec::new(),
-            possibly_live: false,
-            origin: PathBuf::from("<test>"),
-            searchable: String::new(),
+    fn sess(id: &str) -> Session {
+        Session::new("claude", id.into(), "/proj".into(), "<test>".into())
+    }
+
+    fn turn(role: Role, text: &str) -> crate::session::Turn {
+        let text = text.into();
+        crate::session::Turn { role, text }
+    }
+
+    /// The whole screen, one string per row.
+    fn screen(sessions: &[Session], state: &mut ListState, w: u16, h: u16) -> Vec<String> {
+        let visible: Vec<&Session> = sessions.iter().collect();
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let none = (HashSet::new(), HashMap::new());
+        term.draw(|f| ui(f, &visible, state, "", &Mode::List, &none.0, &none.1, None))
+            .unwrap();
+        let cells = term.backend().buffer().content();
+        cells
+            .chunks(w as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn preview_shows_the_initial_prompt_and_always_the_newest_turn() {
+        let mut s = sess("a");
+        s.push(turn(Role::User, "the very first request"), true);
+        for i in 0..30 {
+            let text = format!("reply {i}. {}", "words and more words ".repeat(30));
+            s.push(turn(Role::Assistant, &text), true);
+        }
+        for h in [24, 40, 60] {
+            let mut state = ListState::default().with_selected(Some(0));
+            let rows = screen(std::slice::from_ref(&s), &mut state, 140, h);
+            let at = |needle: &str| rows.iter().position(|r| r.contains(needle));
+            let first = at("❯ the very first request").expect("initial prompt");
+            assert!(at("── initial prompt ──").unwrap() < first);
+            assert!(first < at("── recent turns ──").unwrap());
+            assert!(at("── recent turns ──") < at("◆ reply 29."));
+            // Borders intact, key hints on their own row below them.
+            assert!(rows[2].contains(" Sessions ") && rows[2].contains(" Preview "));
+            assert!(rows.last().unwrap().contains("Enter resume"));
         }
     }
 
-    fn no_nicknames() -> HashMap<String, String> {
-        HashMap::new()
+    #[test]
+    fn list_scrolls_to_keep_the_selection_visible() {
+        let mut sessions: Vec<Session> = (0..100).map(|i| sess(&i.to_string())).collect();
+        for (i, s) in sessions.iter_mut().enumerate() {
+            s.title = format!("title-{i}-");
+        }
+        let mut state = ListState::default();
+        for sel in [0, 5, 50, 99, 98, 60, 0] {
+            state.select(Some(sel));
+            let rows = screen(&sessions, &mut state, 100, 24);
+            let row = rows.iter().position(|r| r.contains("▶")).unwrap();
+            assert!(rows[row + 1].contains(&format!("title-{sel}-")));
+        }
     }
 
     #[test]
@@ -1139,216 +1041,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_filter_matches_everything() {
-        assert!(matches_filter(
-            &sess("hello", "/x", "claude"),
-            "",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn whitespace_only_query_matches_everything() {
-        assert!(matches_filter(
-            &sess("hello", "/x", "claude"),
-            "   ",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn multi_keyword_requires_every_keyword() {
-        let s = sess("panic hotfix", "/proj", "claude");
-        assert!(matches_filter(&s, "panic hotfix", &no_nicknames(), None));
-        assert!(matches_filter(&s, "hotfix panic", &no_nicknames(), None));
-        assert!(!matches_filter(
-            &s,
-            "panic regression",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn multi_keyword_matches_across_different_fields() {
-        // "claude" lives in the tool tag, "proj" in the cwd — both must hit.
-        let s = sess("unrelated title", "/home/me/proj", "claude");
-        assert!(matches_filter(&s, "claude proj", &no_nicknames(), None));
-        assert!(!matches_filter(&s, "codex proj", &no_nicknames(), None));
-    }
-
-    #[test]
-    fn keyword_can_match_via_full_history() {
-        let mut s = sess("t", "/x", "gemini");
-        s.searchable = "filler\nearlyneedle77 from turn one\nmore".into();
-        assert!(matches_filter(
-            &s,
-            "gemini earlyneedle77",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn keyword_can_match_via_nickname() {
-        let mut nicks = no_nicknames();
-        nicks.insert("x".into(), "submission prep".into());
-        let s = sess("some title", "/x", "claude");
-        assert!(matches_filter(&s, "submission", &nicks, None));
-        assert!(matches_filter(&s, "claude submission", &nicks, None));
-        assert!(!matches_filter(&s, "submission codex", &nicks, None));
-    }
-
-    #[test]
-    fn filter_matches_title_case_insensitive() {
-        assert!(matches_filter(
-            &sess("Hello World", "/x", "claude"),
-            "HELLO",
-            &no_nicknames(),
-            None
-        ));
-        assert!(matches_filter(
-            &sess("hello world", "/x", "claude"),
-            "Hello",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn filter_matches_cwd() {
-        assert!(matches_filter(
-            &sess("x", "/home/me/proj", "claude"),
-            "proj",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn filter_matches_backend_tag() {
-        assert!(matches_filter(
-            &sess("x", "/y", "claude"),
-            "claud",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn filter_rejects_no_match() {
-        assert!(!matches_filter(
-            &sess("hello", "/y", "claude"),
-            "xyz",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn full_text_extends_recent_searchable() {
-        let mut s = sess("title", "/x", "claude");
-        s.searchable = "recent turns only".into();
-        // Needle lives only in the warmed full history.
-        assert!(!matches_filter(&s, "ancient", &no_nicknames(), None));
-        assert!(matches_filter(
-            &s,
-            "ancient",
-            &no_nicknames(),
-            Some("an ancient needle from turn one")
-        ));
-        // The tail-window text still matches WITH a cache entry present — on
-        // >cap conversations the full text is oldest-turns-only, so recent
-        // matches must keep coming from s.searchable.
-        assert!(matches_filter(
-            &s,
-            "recent",
-            &no_nicknames(),
-            Some("an ancient needle from turn one")
-        ));
-        // And with no cache entry at all.
-        assert!(matches_filter(&s, "recent", &no_nicknames(), None));
-    }
-
-    #[test]
-    fn warm_search_cache_fills_from_session_files() {
-        use std::io::Write;
-        let mut path = std::env::temp_dir();
-        path.push(format!("ccr-warm-cache-{}.jsonl", std::process::id()));
-        let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(
-            f,
-            r#"{{"type":"user","cwd":"/p","timestamp":"2026-04-19T10:00:00Z","message":{{"content":"WarmNeedle in history"}}}}"#
-        )
-        .unwrap();
-        drop(f);
-        let cache: SearchCache = Arc::new(RwLock::new(HashMap::new()));
-        let cancel = AtomicBool::new(false);
-        warm_search_cache(
-            vec![("sess-1".into(), "claude", path.clone())],
-            &cache,
-            &cancel,
-        );
-        let map = cache.read().unwrap();
-        // Lowercased by append_searchable, keyed by session id.
-        assert!(map.get("sess-1").unwrap().contains("warmneedle in history"));
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn warm_search_cache_skips_unreadable_and_cancelled() {
-        let cache: SearchCache = Arc::new(RwLock::new(HashMap::new()));
-        // Unreadable file → empty result → NOT cached (tail fallback keeps
-        // working for that session).
-        warm_search_cache(
-            vec![("gone".into(), "claude", PathBuf::from("/no/such/file"))],
-            &cache,
-            &AtomicBool::new(false),
-        );
-        assert!(cache.read().unwrap().is_empty());
-        // Cancelled before start → nothing is read or cached.
-        let mut real = std::env::temp_dir();
-        real.push(format!("ccr-warm-cancel-{}.jsonl", std::process::id()));
-        std::fs::write(&real, "{}").ok();
-        warm_search_cache(
-            vec![("c1".into(), "claude", real.clone())],
-            &cache,
-            &AtomicBool::new(true),
-        );
-        assert!(cache.read().unwrap().is_empty());
-        std::fs::remove_file(&real).ok();
-    }
-
-    #[test]
-    fn filter_matches_full_turn_content() {
-        let mut s = sess("unrelated title", "/x", "claude");
-        s.searchable = "the panic came from a race on ccr_trash_dir".into();
-        assert!(matches_filter(&s, "race", &no_nicknames(), None));
-        assert!(matches_filter(&s, "CCR_TRASH_DIR", &no_nicknames(), None));
-        assert!(!matches_filter(
-            &s,
-            "nonexistentword",
-            &no_nicknames(),
-            None
-        ));
-    }
-
-    #[test]
-    fn filter_matches_nickname() {
-        let s = sess("last user message", "/x", "claude");
-        let mut nicks = HashMap::new();
-        nicks.insert("x".into(), "auth refactor sprint".into());
-        assert!(matches_filter(&s, "auth", &nicks, None));
-        assert!(matches_filter(&s, "SPRINT", &nicks, None)); // case-insensitive
-        assert!(!matches_filter(&s, "xyz", &nicks, None));
-    }
-
-    #[test]
     fn move_sel_clamps_to_bounds() {
         let mut state = ListState::default();
-        let s = sess("x", "/y", "claude");
+        let s = sess("x");
         let refs: Vec<&Session> = vec![&s, &s, &s];
         move_sel(&mut state, &refs, 2);
         assert_eq!(state.selected(), Some(2));
@@ -1364,24 +1059,5 @@ mod tests {
         let empty: Vec<&Session> = Vec::new();
         move_sel(&mut state, &empty, 1);
         assert_eq!(state.selected(), None);
-    }
-
-    #[test]
-    fn lazy_count_fills_from_all_turns_once() {
-        // exact_count_for is a pure helper over a cache + a closure that yields turns.
-        let mut cache: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let calls = std::cell::Cell::new(0);
-        let yield_turns = || {
-            calls.set(calls.get() + 1);
-            3usize
-        };
-        let a = exact_count_for(&mut cache, "id1", Some(5), yield_turns);
-        assert_eq!(a, 5); // Some(n) short-circuits, closure not called
-        assert_eq!(calls.get(), 0);
-        let b = exact_count_for(&mut cache, "id2", None, yield_turns);
-        assert_eq!(b, 3);
-        let c = exact_count_for(&mut cache, "id2", None, yield_turns);
-        assert_eq!(c, 3);
-        assert_eq!(calls.get(), 1); // cached on second call
     }
 }

@@ -1,19 +1,16 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, TimeZone};
+use memchr::memmem;
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rayon::prelude::*;
 
 use crate::backends::Backend;
-use crate::session::{
-    PLACEHOLDER_TITLE, PREVIEW_TURNS, Role, Session, TITLE_MAX, Turn, append_searchable,
-};
-use crate::util::{is_possibly_live, truncate};
+use crate::index::Index;
+use crate::jsonl;
+use crate::session::{Role, Session, Turn, UNKNOWN_CWD};
 
 pub struct CodexBackend;
 
@@ -39,7 +36,7 @@ impl Backend for CodexBackend {
         Self::NAME
     }
 
-    fn scan(&self) -> Result<Vec<Session>> {
+    fn scan(&self, index: &Index) -> Result<Vec<Session>> {
         let root = Self::sessions_dir()?;
         if !root.exists() {
             return Ok(Vec::new());
@@ -47,7 +44,10 @@ impl Backend for CodexBackend {
         let mut files = Vec::new();
         walk_jsonl(&root, &mut files)?;
         // Parallel parse — see claude backend comment on HPC latency.
-        let out: Vec<Session> = files.par_iter().filter_map(|p| scan_one(p)).collect();
+        let out = files
+            .par_iter()
+            .filter_map(|p| scan_one(index, p))
+            .collect();
         Ok(out)
     }
 
@@ -64,38 +64,9 @@ impl Backend for CodexBackend {
     }
 
     fn all_turns_at(&self, origin: &Path) -> Result<Vec<Turn>> {
-        let file = fs::File::open(origin).with_context(|| format!("open {}", origin.display()))?;
-        let reader = BufReader::new(file);
         let mut turns = Vec::new();
-        for line in reader.lines() {
-            let Ok(line) = line else { continue };
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if v.get("type").and_then(|t| t.as_str()) != Some("response_item") {
-                continue;
-            }
-            let payload = v.get("payload").unwrap_or(&Value::Null);
-            if payload.get("type").and_then(|t| t.as_str()) != Some("message") {
-                continue;
-            }
-            let Some(role) = payload
-                .get("role")
-                .and_then(|r| r.as_str())
-                .and_then(Role::parse)
-            else {
-                continue;
-            };
-            let content = payload.get("content").unwrap_or(&Value::Null);
-            let text = extract_codex_text(content);
-            if text.trim().is_empty() || is_system_prefix(&text) {
-                continue;
-            }
-            turns.push(Turn { role, text });
-        }
+        jsonl::for_each_line(origin, |line| turns.extend(turn(line)))
+            .with_context(|| format!("read {}", origin.display()))?;
         Ok(turns)
     }
 }
@@ -113,125 +84,64 @@ fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Read the first line (Codex `session_meta` with id + cwd).
-fn read_head_line(path: &Path) -> Option<String> {
-    let f = fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(f);
-    let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    if line.trim().is_empty() {
-        None
-    } else {
-        Some(line)
-    }
+fn scan_one(index: &Index, path: &Path) -> Option<Session> {
+    jsonl::scan(index, path, || blank(path), apply)
 }
 
-/// Parse one Codex session from head meta + a bounded tail window.
-fn scan_one(path: &Path) -> Option<Session> {
-    let head = read_head_line(path)?;
-    crate::tail::scan_windowed(
-        path,
-        crate::tail::TAIL_WINDOW_INITIAL,
-        crate::tail::TAIL_WINDOW_MAX,
-        |tail, reached_start| {
-            // Prepend head so `session_meta` (id+cwd) is always present. When
-            // reached_start the head line is already inside the tail window, so
-            // skip the prepend to avoid a duplicate session_meta and the extra
-            // allocation.
-            let parsed = if reached_start {
-                parse_session_from_reader(Cursor::new(tail), path.to_path_buf())
-            } else {
-                let combined = format!("{head}\n{tail}");
-                parse_session_from_reader(Cursor::new(combined.as_str()), path.to_path_buf())
-            };
-            parsed.ok().flatten()
-        },
+/// The id stays empty until the `session_meta` record supplies it.
+fn blank(path: &Path) -> Session {
+    Session::new(
+        CodexBackend::NAME,
+        String::new(),
+        UNKNOWN_CWD.into(),
+        path.into(),
     )
 }
 
-pub(crate) fn parse_session_from_reader(
-    reader: impl BufRead,
-    origin: PathBuf,
-) -> Result<Option<Session>> {
-    let mut id: Option<String> = None;
-    let mut cwd: Option<PathBuf> = None;
-    let mut last_ts: Option<DateTime<Local>> = None;
-    let mut title: Option<String> = None;
-    let mut message_count = 0usize;
-    let mut turns: VecDeque<Turn> = VecDeque::with_capacity(PREVIEW_TURNS);
-    let mut searchable = String::new();
-
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-
-        if let Some(ts) = v.get("timestamp").and_then(|t| t.as_str())
-            && let Ok(parsed) = DateTime::parse_from_rfc3339(ts)
-        {
-            last_ts = Some(parsed.with_timezone(&Local));
-        }
-
-        let record_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        let payload = v.get("payload").unwrap_or(&Value::Null);
-
-        match record_type {
-            "session_meta" => {
-                if let Some(session_id) = payload.get("id").and_then(|i| i.as_str()) {
-                    id = Some(session_id.to_string());
-                }
-                if let Some(c) = payload.get("cwd").and_then(|c| c.as_str()) {
-                    cwd = Some(PathBuf::from(c));
-                }
-            }
-            "response_item" => {
-                if payload.get("type").and_then(|t| t.as_str()) != Some("message") {
-                    continue;
-                }
-                let role_str = payload.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                let Some(role) = Role::parse(role_str) else {
-                    continue;
-                };
-                let content = payload.get("content").unwrap_or(&Value::Null);
-                let text = extract_codex_text(content);
-                if text.trim().is_empty() || is_system_prefix(&text) {
-                    continue;
-                }
-                message_count += 1;
-                if role == Role::User {
-                    title = Some(truncate(&text, TITLE_MAX));
-                }
-                append_searchable(&mut searchable, &text);
-                if turns.len() == PREVIEW_TURNS {
-                    turns.pop_front();
-                }
-                turns.push_back(Turn { role, text });
-            }
-            _ => {}
+/// Fold one record into the session.
+fn apply(s: &mut Session, line: &[u8]) {
+    if let Some(t) = timestamp(line) {
+        jsonl::set_time(s, t);
+    }
+    // Only the first `session_meta` describes this file: a forked session
+    // repeats its parent's afterwards.
+    if s.id.is_empty()
+        && memmem::find(line, b"\"session_meta\"").is_some()
+        && let Ok(v) = serde_json::from_slice::<Value>(line)
+        && v["type"] == "session_meta"
+        && let Some(id) = v["payload"]["id"].as_str()
+    {
+        s.id = id.into();
+        if let Some(cwd) = v["payload"]["cwd"].as_str() {
+            s.cwd = cwd.into();
         }
     }
+    if let Some(turn) = turn(line) {
+        s.push(turn, true);
+    }
+}
 
-    let Some(id) = id else { return Ok(None) };
-    let cwd = cwd.unwrap_or_else(|| PathBuf::from("(unknown)"));
-    let title = title.unwrap_or_else(|| PLACEHOLDER_TITLE.into());
-    let last_activity = last_ts.unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap());
+/// Codex starts every record with its timestamp, so there is no need to parse
+/// the (often huge) rest of the line for it.
+fn timestamp(line: &[u8]) -> Option<&str> {
+    const KEY: &[u8] = b"\"timestamp\":\"";
+    let head = &line[..line.len().min(256)];
+    let rest = &head[memmem::find(head, KEY)? + KEY.len()..];
+    std::str::from_utf8(&rest[..memchr::memchr(b'"', rest)?]).ok()
+}
 
-    Ok(Some(Session {
-        backend: CodexBackend::NAME,
-        id,
-        cwd,
-        title,
-        last_activity,
-        message_count: Some(message_count),
-        preview: turns.into_iter().collect(),
-        possibly_live: is_possibly_live(last_activity),
-        origin,
-        searchable,
-    }))
+fn turn(line: &[u8]) -> Option<Turn> {
+    // Nearly all of a rollout is tool output. Quotes inside JSON strings are
+    // escaped, so this finds only a real "message" value, without parsing.
+    memmem::find(line, b"\"message\"")?;
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let payload = &v["payload"];
+    if v["type"] != "response_item" || payload["type"] != "message" {
+        return None;
+    }
+    let role = Role::parse(payload["role"].as_str()?)?;
+    let text = extract_codex_text(&payload["content"]);
+    (!text.trim().is_empty() && !is_system_prefix(&text)).then_some(Turn { role, text })
 }
 
 fn extract_codex_text(content: &Value) -> String {
@@ -256,10 +166,22 @@ fn is_system_prefix(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     fn parse(jsonl: &str) -> Option<Session> {
-        parse_session_from_reader(Cursor::new(jsonl), PathBuf::from("<test>")).unwrap()
+        let mut s = blank(Path::new("<test>"));
+        jsonl.lines().for_each(|l| apply(&mut s, l.as_bytes()));
+        (!s.id.is_empty()).then_some(s)
+    }
+
+    #[test]
+    fn forked_session_keeps_its_own_id() {
+        let jsonl = r#"{"timestamp":"2026-04-01T19:28:35Z","type":"session_meta","payload":{"id":"fork","cwd":"/a"}}
+{"timestamp":"2026-04-01T19:28:36Z","type":"session_meta","payload":{"id":"parent","cwd":"/b"}}
+{"timestamp":"2026-04-01T19:28:40Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}
+"#;
+        let s = parse(jsonl).expect("session");
+        assert_eq!((s.id.as_str(), s.cwd.to_str()), ("fork", Some("/a")));
+        assert_eq!(s.last_activity.timestamp(), 1775071720);
     }
 
     #[test]
@@ -300,33 +222,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_one_uses_head_meta_and_tail_turns() {
-        use std::io::Write;
-        let mut path = std::env::temp_dir();
-        path.push("ccr-codex-scan-one.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(
-            f,
-            r#"{{"type":"session_meta","timestamp":"2026-04-01T19:28:35Z","payload":{{"id":"sid-9","cwd":"/my/proj"}}}}"#
-        )
-        .unwrap();
-        for i in 0..40 {
-            writeln!(
-                f,
-                r#"{{"type":"response_item","timestamp":"2026-04-01T19:29:0{}Z","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"q {}"}}]}}}}"#,
-                i % 10, i
-            )
-            .unwrap();
-        }
-        let s = scan_one(&path).expect("session");
-        assert_eq!(s.id, "sid-9");
-        assert_eq!(s.cwd, std::path::PathBuf::from("/my/proj"));
-        assert!(s.title.starts_with("q "));
-        assert_eq!(s.message_count, None);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
     fn developer_role_is_skipped() {
         let jsonl = r#"{"type":"session_meta","timestamp":"2026-04-01T19:28:35.898Z","payload":{"id":"abc","cwd":"/x"}}
 {"type":"response_item","timestamp":"2026-04-01T19:28:40Z","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"system prompt"}]}}
@@ -334,6 +229,6 @@ mod tests {
 "#;
         let s = parse(jsonl).expect("session");
         assert_eq!(s.title, "actual");
-        assert_eq!(s.message_count, Some(1));
+        assert_eq!(s.message_count, 1);
     }
 }

@@ -65,6 +65,7 @@ impl Fixture {
             .env("CCR_GEMINI_DIR", self.root.join("no-gemini"))
             .env("CCR_OPENCODE_DIR", self.root.join("no-opencode"))
             .env("CCR_ANTIGRAVITY_DIR", self.root.join("no-antigravity"))
+            .env("CCR_INDEX_FILE", self.root.join("index.db"))
             .env("PATH", path)
             .output()
             .expect("run ccr")
@@ -259,6 +260,8 @@ fn resume_opencode_session_from_sqlite_store() {
         .env("CCR_CODEX_DIR", root.join("no-codex"))
         .env("CCR_GEMINI_DIR", root.join("no-gemini"))
         .env("CCR_OPENCODE_DIR", &data)
+        .env("CCR_ANTIGRAVITY_DIR", root.join("no-antigravity"))
+        .env("CCR_INDEX_FILE", root.join("index.db"))
         .env("PATH", path)
         .output()
         .expect("run ccr");

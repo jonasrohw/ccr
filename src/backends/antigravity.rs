@@ -10,10 +10,9 @@ use std::{
 
 use crate::{
     backends::Backend,
-    session::{
-        PLACEHOLDER_TITLE, PREVIEW_TURNS, Role, Session, TITLE_MAX, Turn, append_searchable,
-    },
-    util::{file_mtime, is_possibly_live, pgrep_session_flags, truncate},
+    index::{Index, stamp_db},
+    session::{Role, Session, TITLE_MAX, Turn},
+    util::{file_mtime, pgrep_session_flags, truncate},
 };
 
 pub struct AntigravityBackend;
@@ -66,46 +65,32 @@ impl AntigravityBackend {
             let Ok(turns) = Self.all_turns_at(&origin) else {
                 continue;
             };
-            let last_activity = DateTime::parse_from_rfc3339(&timestamp.replace(' ', "T"))
+            let mut s = Session::new("antigravity", id, cwd, origin);
+            s.last_activity = DateTime::parse_from_rfc3339(&timestamp.replace(' ', "T"))
                 .map(|t| t.with_timezone(&Local))
-                .unwrap_or_else(|_| file_mtime(&origin));
-            let mut searchable = String::new();
-            for turn in &turns {
-                append_searchable(&mut searchable, &turn.text);
+                .unwrap_or_else(|_| file_mtime(&s.origin));
+            for turn in turns {
+                s.push(turn, true);
             }
-            let title = if title.trim().is_empty() {
-                turns
-                    .iter()
-                    .rev()
-                    .find(|t| t.role == Role::User)
-                    .map(|t| truncate(&t.text, TITLE_MAX))
-                    .unwrap_or_else(|| PLACEHOLDER_TITLE.into())
-            } else {
-                truncate(&title, TITLE_MAX)
-            };
-            let message_count = Some(turns.len());
-            let preview = turns
-                .into_iter()
-                .rev()
-                .take(PREVIEW_TURNS)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            sessions.push(Session {
-                backend: "antigravity",
-                id,
-                cwd,
-                title,
-                last_activity,
-                message_count,
-                preview,
-                possibly_live: is_possibly_live(last_activity),
-                origin,
-                searchable,
-            });
+            if !title.trim().is_empty() {
+                s.title = truncate(&title, TITLE_MAX);
+            }
+            sessions.push(s);
         }
         Ok(sessions)
+    }
+
+    /// Changes whenever the summaries or any conversation does.
+    fn stamp(root: &Path) -> Option<String> {
+        let mut stamps = vec![stamp_db(&root.join("conversation_summaries.db"))?];
+        for f in std::fs::read_dir(root.join("conversations")).ok()? {
+            let path = f.ok()?.path();
+            if path.extension().is_some_and(|e| e == "db") {
+                stamps.push(format!("{}={}", path.display(), stamp_db(&path)?));
+            }
+        }
+        stamps.sort();
+        Some(stamps.join("\n"))
     }
 }
 
@@ -113,8 +98,12 @@ impl Backend for AntigravityBackend {
     fn name(&self) -> &'static str {
         "antigravity"
     }
-    fn scan(&self) -> Result<Vec<Session>> {
-        Self::scan_root(&Self::root()?)
+    fn scan(&self, index: &Index) -> Result<Vec<Session>> {
+        let root = Self::root()?;
+        match Self::stamp(&root) {
+            Some(stamp) => index.cached(&root.to_string_lossy(), stamp, || Self::scan_root(&root)),
+            None => Self::scan_root(&root),
+        }
     }
     fn resume(&self, s: &Session) -> Command {
         let mut cmd = Command::new("agy");
@@ -315,12 +304,12 @@ mod tests {
         let s = &sessions[0];
         assert_eq!(s.backend, "antigravity");
         assert_eq!(s.cwd, Path::new("/tmp/my project"));
-        assert_eq!(s.message_count, Some(2));
+        assert_eq!(s.message_count, 2);
         assert_eq!(s.last_activity.timestamp(), 1793018096);
         assert_eq!(s.preview[0].text, "Fix this");
         assert_eq!(s.preview[1].text, "Hello, 世界");
-        assert!(!s.searchable.contains("thinking"));
-        assert!(!s.searchable.contains("system"));
+        assert!(!s.text.contains("thinking"));
+        assert!(!s.text.contains("system"));
         let dump = AntigravityBackend.show(s).unwrap();
         assert_eq!(dump.lines().count(), 3);
         for line in dump.lines() {

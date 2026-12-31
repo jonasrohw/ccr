@@ -125,11 +125,13 @@ dependencies = [
  "clap",
  "crossterm",
  "dirs",
+ "memchr",
  "ratatui",
  "rayon",
  "rusqlite",
  "serde",
  "serde_json",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

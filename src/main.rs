@@ -3,9 +3,12 @@ use clap::{Parser, Subcommand};
 
 mod backends;
 mod bookmarks;
+mod index;
+mod jsonl;
+mod message;
 mod nicknames;
+mod search;
 mod session;
-mod tail;
 mod tui;
 mod util;
 
@@ -189,25 +192,9 @@ pub(crate) fn format_md(s: &Session, turns: &[Turn]) -> String {
     out
 }
 
-/// Replace any `None` message_count with a freshly computed value. The counter
-/// is injected so the hot path stays testable without touching the filesystem.
-fn fill_counts(sessions: &mut [Session], count: impl Fn(&Session) -> usize) {
-    for s in sessions.iter_mut() {
-        if s.message_count.is_none() {
-            s.message_count = Some(count(s));
-        }
-    }
-}
-
 fn run_stats() -> Result<()> {
     let backends = all();
-    let mut sessions = scan_all(&backends);
-    fill_counts(&mut sessions, |s| {
-        by_name(&backends, s.backend)
-            .and_then(|b| b.all_turns(s).ok())
-            .map(|t| t.len())
-            .unwrap_or(0)
-    });
+    let sessions = scan_all(&backends);
     print!("{}", format_stats(&sessions));
     Ok(())
 }
@@ -218,7 +205,7 @@ pub(crate) fn format_stats(sessions: &[Session]) -> String {
 
     let mut out = String::new();
     let total = sessions.len();
-    let total_turns: usize = sessions.iter().filter_map(|s| s.message_count).sum();
+    let total_turns: usize = sessions.iter().map(|s| s.message_count).sum();
     let tools: std::collections::BTreeSet<&str> = sessions.iter().map(|s| s.backend).collect();
 
     out.push_str(&format!(
@@ -233,7 +220,7 @@ pub(crate) fn format_stats(sessions: &[Session]) -> String {
     for s in sessions {
         let e = by_tool.entry(s.backend).or_default();
         e.0 += 1;
-        e.1 += s.message_count.unwrap_or(0);
+        e.1 += s.message_count;
     }
     out.push_str("\nBy tool:\n");
     let mut tool_rows: Vec<_> = by_tool.iter().collect();
@@ -472,18 +459,10 @@ mod tests {
     }
 
     fn sample_session() -> Session {
-        Session {
-            backend: "claude",
-            id: "abc-123".into(),
-            cwd: PathBuf::from("/proj"),
-            title: "hi".into(),
-            last_activity: Local::now(),
-            message_count: Some(2),
-            preview: Vec::new(),
-            possibly_live: false,
-            origin: PathBuf::from("<t>"),
-            searchable: String::new(),
-        }
+        let mut s = Session::new("claude", "abc-123".into(), "/proj".into(), "<t>".into());
+        s.last_activity = Local::now();
+        s.message_count = 2;
+        s
     }
 
     fn sample_turns() -> Vec<Turn> {
@@ -529,36 +508,16 @@ mod tests {
     }
 
     #[test]
-    fn fill_counts_replaces_none_with_computed() {
-        let mut s = sample_session();
-        s.message_count = None;
-        let mut sessions = vec![s];
-        fill_counts(&mut sessions, |_s| 7);
-        assert_eq!(sessions[0].message_count, Some(7));
-    }
-
-    #[test]
-    fn format_json_message_count_is_turn_count_not_null() {
-        let mut s = sample_session();
-        s.message_count = None;
-        let turns = sample_turns(); // 2 turns
-        let json = format_json(&s, &turns).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["message_count"], 2);
-        assert!(!v["message_count"].is_null());
-    }
-
-    #[test]
     fn format_stats_groups_by_tool_and_project() {
         let mut a = sample_session();
         a.cwd = PathBuf::from("/repos/alpha");
         a.backend = "claude";
-        a.message_count = Some(10);
+        a.message_count = 10;
         let mut b = a.clone();
         b.id = "def".into();
         b.backend = "codex";
         b.cwd = PathBuf::from("/repos/beta");
-        b.message_count = Some(3);
+        b.message_count = 3;
 
         let out = format_stats(&[a, b]);
         assert!(out.contains("Total: 2 sessions"));

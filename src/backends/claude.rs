@@ -1,19 +1,15 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rayon::prelude::*;
 
 use crate::backends::Backend;
-use crate::session::{
-    PLACEHOLDER_TITLE, PREVIEW_TURNS, Role, Session, TITLE_MAX, Turn, append_searchable,
-};
-use crate::util::{is_possibly_live, truncate};
+use crate::index::Index;
+use crate::jsonl;
+use crate::session::{Role, Session, Turn, UNKNOWN_CWD};
 
 pub struct ClaudeBackend;
 
@@ -39,7 +35,7 @@ impl Backend for ClaudeBackend {
         Self::NAME
     }
 
-    fn scan(&self) -> Result<Vec<Session>> {
+    fn scan(&self, index: &Index) -> Result<Vec<Session>> {
         let root = Self::projects_dir()?;
         if !root.exists() {
             return Ok(Vec::new());
@@ -61,14 +57,16 @@ impl Backend for ClaudeBackend {
         }
         // Parallel parse — dominates on NFS / shared filesystems where
         // per-file latency is the bottleneck (HPC home dirs, etc.).
-        let out: Vec<Session> = files.par_iter().filter_map(|p| scan_one(p)).collect();
+        let out = files
+            .par_iter()
+            .filter_map(|p| scan_one(index, p))
+            .collect();
         Ok(out)
     }
 
     fn resume(&self, s: &Session) -> Command {
         let mut cmd = Command::new("claude");
-        let cwd = launch_cwd(&s.origin).unwrap_or_else(|| s.cwd.clone());
-        cmd.arg("--resume").arg(&s.id).current_dir(cwd);
+        cmd.arg("--resume").arg(&s.id).current_dir(&s.cwd);
         cmd
     }
 
@@ -79,77 +77,54 @@ impl Backend for ClaudeBackend {
     }
 
     fn all_turns_at(&self, origin: &Path) -> Result<Vec<Turn>> {
-        let file = fs::File::open(origin).with_context(|| format!("open {}", origin.display()))?;
-        let reader = BufReader::new(file);
         let mut turns = Vec::new();
-        for line in reader.lines() {
-            let Ok(line) = line else { continue };
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let Some(role) = v.get("type").and_then(|t| t.as_str()).and_then(Role::parse) else {
-                continue;
-            };
-            let Some(content) = v.get("message").and_then(|m| m.get("content")) else {
-                continue;
-            };
-            let text = extract_text(content);
-            if text.trim().is_empty() {
-                continue;
-            }
-            turns.push(Turn { role, text });
-        }
+        jsonl::for_each_line(origin, |line| {
+            turns.extend(serde_json::from_slice(line).ok().and_then(|v| turn(&v)));
+        })
+        .with_context(|| format!("read {}", origin.display()))?;
         Ok(turns)
     }
 }
 
-/// How much of the file head to search for the launch cwd. The first records
-/// of a session carry it; the bound keeps resume snappy on huge files.
-const LAUNCH_CWD_WINDOW: u64 = 256 * 1024;
-
-/// First `cwd` recorded in the session file — the directory the session was
-/// launched from. Claude Code stores the file under that directory's encoding
-/// in `projects/`, and `claude --resume <id>` only searches the store slot for
-/// the current working directory, so resume must run from the launch cwd.
-/// `Session.cwd` is not that: it comes from the tail window, which reports the
-/// *latest* cwd when a session changed directory mid-conversation.
-fn launch_cwd(origin: &Path) -> Option<PathBuf> {
-    use std::io::Read;
-    let file = fs::File::open(origin).ok()?;
-    let reader = BufReader::new(file.take(LAUNCH_CWD_WINDOW));
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if let Some(c) = v.get("cwd").and_then(|c| c.as_str()) {
-            return Some(PathBuf::from(c));
-        }
-    }
-    None
+fn scan_one(index: &Index, path: &Path) -> Option<Session> {
+    let id = path.file_stem()?.to_str()?;
+    jsonl::scan(index, path, || blank(id, path), apply)
 }
 
-/// Parse one Claude session from a bounded tail window, growing the window
-/// (up to `TAIL_WINDOW_MAX`) only while the title is still the placeholder and
-/// the file start has not been reached. Returns `None` on unreadable files or
-/// empty ids.
-fn scan_one(path: &std::path::Path) -> Option<Session> {
-    let id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    crate::tail::scan_windowed(
-        path,
-        crate::tail::TAIL_WINDOW_INITIAL,
-        crate::tail::TAIL_WINDOW_MAX,
-        |text, _reached_start| {
-            parse_session_from_reader(&id, path.to_path_buf(), Cursor::new(text)).ok()
-        },
+fn blank(id: &str, path: &Path) -> Session {
+    Session::new(
+        ClaudeBackend::NAME,
+        id.into(),
+        UNKNOWN_CWD.into(),
+        path.into(),
     )
+}
+
+/// Fold one record into the session.
+fn apply(s: &mut Session, line: &[u8]) {
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    // The first cwd is where the session was launched. `claude --resume` only
+    // looks in the store slot of the directory it runs in, so later ones
+    // (after a `cd`) must not replace it.
+    if s.cwd.as_os_str() == UNKNOWN_CWD
+        && let Some(cwd) = v["cwd"].as_str()
+    {
+        s.cwd = cwd.into();
+    }
+    if let Some(t) = v["timestamp"].as_str() {
+        jsonl::set_time(s, t);
+    }
+    if let Some(turn) = turn(&v) {
+        s.push(turn, v["isMeta"] != true && v["isCompactSummary"] != true);
+    }
+}
+
+fn turn(v: &Value) -> Option<Turn> {
+    let role = Role::parse(v["type"].as_str()?)?;
+    let text = extract_text(&v["message"]["content"]);
+    (!text.trim().is_empty()).then_some(Turn { role, text })
 }
 
 fn extract_text(content: &Value) -> String {
@@ -170,86 +145,15 @@ fn extract_text(content: &Value) -> String {
     }
 }
 
-pub(crate) fn parse_session_from_reader(
-    id: &str,
-    origin: PathBuf,
-    reader: impl BufRead,
-) -> Result<Session> {
-    let mut cwd: Option<PathBuf> = None;
-    let mut title: Option<String> = None;
-    let mut last_ts: Option<DateTime<Local>> = None;
-    let mut message_count = 0usize;
-    let mut turns: VecDeque<Turn> = VecDeque::with_capacity(PREVIEW_TURNS);
-    let mut searchable = String::new();
-
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-
-        if let Some(c) = v.get("cwd").and_then(|c| c.as_str())
-            && cwd.is_none()
-        {
-            cwd = Some(PathBuf::from(c));
-        }
-        if let Some(ts) = v.get("timestamp").and_then(|t| t.as_str())
-            && let Ok(parsed) = DateTime::parse_from_rfc3339(ts)
-        {
-            last_ts = Some(parsed.with_timezone(&Local));
-        }
-
-        let Some(role) = v.get("type").and_then(|t| t.as_str()).and_then(Role::parse) else {
-            continue;
-        };
-
-        let Some(content) = v.get("message").and_then(|m| m.get("content")) else {
-            continue;
-        };
-        let text = extract_text(content);
-        if text.trim().is_empty() {
-            continue;
-        }
-        message_count += 1;
-        if role == Role::User {
-            title = Some(truncate(&text, TITLE_MAX));
-        }
-        append_searchable(&mut searchable, &text);
-        if turns.len() == PREVIEW_TURNS {
-            turns.pop_front();
-        }
-        turns.push_back(Turn { role, text });
-    }
-
-    let cwd = cwd.unwrap_or_else(|| PathBuf::from("(unknown)"));
-    let title = title.unwrap_or_else(|| PLACEHOLDER_TITLE.into());
-    let last_activity = last_ts.unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap());
-
-    Ok(Session {
-        backend: ClaudeBackend::NAME,
-        id: id.to_string(),
-        cwd,
-        title,
-        last_activity,
-        message_count: Some(message_count),
-        preview: turns.into_iter().collect(),
-        possibly_live: is_possibly_live(last_activity),
-        origin,
-        searchable,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use crate::session::PREVIEW_TURNS;
 
     fn parse(jsonl: &str) -> Session {
-        parse_session_from_reader("abc-123", PathBuf::from("<test>"), Cursor::new(jsonl))
-            .expect("parse ok")
+        let mut s = blank("abc-123", Path::new("<test>"));
+        jsonl.lines().for_each(|l| apply(&mut s, l.as_bytes()));
+        s
     }
 
     #[test]
@@ -263,7 +167,7 @@ mod tests {
         assert_eq!(s.backend, "claude");
         assert_eq!(s.cwd, PathBuf::from("/home/me/proj"));
         assert_eq!(s.title, "follow up question");
-        assert_eq!(s.message_count, Some(3));
+        assert_eq!(s.message_count, 3);
         assert_eq!(s.preview.len(), 3);
         assert_eq!(s.preview[0].role, Role::User);
         assert_eq!(s.preview[1].role, Role::Assistant);
@@ -277,7 +181,7 @@ mod tests {
 "#;
         let s = parse(jsonl);
         assert_eq!(s.title, "real");
-        assert_eq!(s.message_count, Some(1));
+        assert_eq!(s.message_count, 1);
     }
 
     #[test]
@@ -295,7 +199,7 @@ mod tests {
 "#;
         let s = parse(jsonl);
         assert_eq!(s.title, "(no user message)");
-        assert_eq!(s.message_count, Some(0));
+        assert_eq!(s.message_count, 0);
     }
 
     #[test]
@@ -303,7 +207,7 @@ mod tests {
         let jsonl = "not json\n\n{\"type\":\"user\",\"cwd\":\"/x\",\"timestamp\":\"2026-04-19T10:00:00Z\",\"message\":{\"content\":\"ok\"}}\n";
         let s = parse(jsonl);
         assert_eq!(s.title, "ok");
-        assert_eq!(s.message_count, Some(1));
+        assert_eq!(s.message_count, 1);
     }
 
     #[test]
@@ -314,7 +218,7 @@ mod tests {
 "#
         );
         let s = parse(&jsonl);
-        assert!(s.title.chars().count() <= TITLE_MAX + 1);
+        assert!(s.title.chars().count() <= crate::session::TITLE_MAX + 1);
         assert!(s.title.ends_with('…'));
     }
 
@@ -338,116 +242,58 @@ mod tests {
             ));
         }
         let s = parse(&jsonl);
-        assert_eq!(s.message_count, Some(20));
+        assert_eq!(s.message_count, 20);
         assert_eq!(s.preview.len(), PREVIEW_TURNS);
         assert_eq!(s.preview.last().unwrap().text, "msg 19");
     }
 
     #[test]
-    fn scan_one_reads_tail_and_nulls_count() {
-        use std::io::Write;
-        let mut path = std::env::temp_dir();
-        path.push("ccr-claude-scan-one.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
-        for i in 0..50 {
-            writeln!(
-                f,
-                r#"{{"type":"user","cwd":"/proj","timestamp":"2026-04-19T10:00:0{}Z","message":{{"content":"msg {}"}}}}"#,
-                i % 10, i
-            )
-            .unwrap();
+    fn scan_searches_and_counts_the_whole_file() {
+        let path = std::env::temp_dir().join(format!("ccr-claude-{}.jsonl", std::process::id()));
+        let mut jsonl = String::new();
+        for i in 0..2_000 {
+            let pad = "padding ".repeat(20);
+            jsonl.push_str(&format!(
+                r#"{{"type":"user","cwd":"/p","timestamp":"2026-04-19T10:00:00Z","message":{{"content":"needle{i}x {pad}"}}}}"#
+            ));
+            jsonl.push('\n');
         }
-        let s = scan_one(&path).expect("session");
-        assert_eq!(s.cwd, std::path::PathBuf::from("/proj"));
-        assert!(s.title.starts_with("msg "));
-        assert_eq!(s.message_count, None); // tail window => count not computed
-        assert_eq!(s.preview.len(), PREVIEW_TURNS);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn full_searchable_covers_turns_beyond_tail_window() {
-        use std::io::Write;
-        let mut path = std::env::temp_dir();
-        path.push(format!("ccr-full-searchable-{}.jsonl", std::process::id()));
-        let mut f = std::fs::File::create(&path).unwrap();
-        // First message carries the needle; ~75KB of filler pushes it beyond
-        // the 64KB initial tail window (title resolves in that window, so the
-        // scan never grows it back to the file start).
-        writeln!(
-            f,
-            r#"{{"type":"user","cwd":"/p","timestamp":"2026-04-19T10:00:00Z","message":{{"content":"earlyneedle77 from the very first turn"}}}}"#
-        )
-        .unwrap();
-        for i in 0..500 {
-            writeln!(
-                f,
-                r#"{{"type":"user","cwd":"/p","timestamp":"2026-04-19T10:00:00Z","message":{{"content":"filler message number {i} padding padding padding padding padding padding"}}}}"#
-            )
-            .unwrap();
+        fs::write(&path, jsonl).unwrap();
+        let s = scan_one(&Index::default(), &path).expect("session");
+        assert_eq!(s.message_count, 2_000);
+        for i in 0..2_000 {
+            assert!(s.text.contains(&format!("needle{i}x")));
         }
-        let s = scan_one(&path).expect("session");
-        assert!(
-            !s.searchable.contains("earlyneedle77"),
-            "tail-window searchable unexpectedly reached the file start — grow the filler"
-        );
-        let full = crate::backends::full_searchable(&ClaudeBackend, &path);
-        assert!(full.contains("earlyneedle77"));
-        assert!(full.contains("filler message number 0"));
-        std::fs::remove_file(&path).ok();
+        assert_eq!(ClaudeBackend.all_turns(&s).unwrap().len(), 2_000);
+        fs::remove_file(&path).ok();
     }
 
     #[test]
     fn resume_runs_from_launch_cwd_not_latest_cwd() {
-        use std::io::Write;
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "ccr-resume-launch-cwd-{}.jsonl",
-            std::process::id()
-        ));
-        let mut f = std::fs::File::create(&path).unwrap();
-        // Session launched at /launch/root, then cd'd to a subdirectory.
-        // ~75KB of filler pushes the first record beyond the 64KB tail window,
-        // so the scan only ever sees the post-cd cwd.
-        writeln!(
-            f,
-            r#"{{"type":"user","cwd":"/launch/root","timestamp":"2026-04-19T10:00:00Z","message":{{"content":"start"}}}}"#
-        )
-        .unwrap();
-        for i in 0..500 {
-            writeln!(
-                f,
-                r#"{{"type":"user","cwd":"/launch/root/sub","timestamp":"2026-04-19T10:00:01Z","message":{{"content":"filler message number {i} padding padding padding padding padding padding"}}}}"#
-            )
-            .unwrap();
-        }
-        let s = scan_one(&path).expect("session");
-        assert_eq!(
-            s.cwd,
-            PathBuf::from("/launch/root/sub"),
-            "tail-window scan should report the latest cwd — grow the filler if not"
+        let s = parse(
+            r#"{"type":"user","cwd":"/launch/root","timestamp":"2026-04-19T10:00:00Z","message":{"content":"start"}}
+{"type":"user","cwd":"/launch/root/sub","timestamp":"2026-04-19T10:00:01Z","message":{"content":"later"}}
+"#,
         );
-        let cmd = ClaudeBackend.resume(&s);
         assert_eq!(
-            cmd.get_current_dir(),
-            Some(Path::new("/launch/root")),
-            "resume must run from the launch cwd or `claude --resume` won't find the session"
+            ClaudeBackend.resume(&s).get_current_dir(),
+            Some(Path::new("/launch/root"))
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
-    fn resume_falls_back_to_session_cwd_when_origin_unreadable() {
-        let jsonl = r#"{"type":"user","cwd":"/proj","timestamp":"2026-04-19T10:00:00Z","message":{"content":"hi"}}
-"#;
-        let s = parse_session_from_reader(
-            "abc-123",
-            PathBuf::from("/nonexistent/origin.jsonl"),
-            Cursor::new(jsonl),
-        )
-        .unwrap();
-        let cmd = ClaudeBackend.resume(&s);
-        assert_eq!(cmd.get_current_dir(), Some(Path::new("/proj")));
+    fn meta_records_are_not_prompts() {
+        let s = parse(
+            r#"{"type":"user","isMeta":true,"cwd":"/x","message":{"content":"Base directory for this skill"}}
+{"type":"user","cwd":"/x","message":{"content":"real"}}
+{"type":"user","isCompactSummary":true,"cwd":"/x","message":{"content":"This session is being continued"}}
+"#,
+        );
+        assert_eq!(
+            (s.first_prompt.as_str(), s.title.as_str()),
+            ("real", "real")
+        );
+        assert_eq!(s.message_count, 3);
     }
 
     #[test]
@@ -456,25 +302,5 @@ mod tests {
         assert_eq!(cmd.get_program(), "claude");
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec!["continue this"]);
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/proj")));
-    }
-
-    #[test]
-    fn tail_scan_searchable_covers_recent_turns() {
-        use std::io::Write;
-        let mut path = std::env::temp_dir();
-        path.push("ccr-claude-searchable.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
-        for i in 0..30 {
-            writeln!(
-                f,
-                r#"{{"type":"user","cwd":"/p","timestamp":"2026-04-19T10:00:00Z","message":{{"content":"needle{}"}}}}"#,
-                i
-            )
-            .unwrap();
-        }
-        let s = scan_one(&path).expect("session");
-        // recent turns are present in searchable
-        assert!(s.searchable.contains("needle29"));
-        std::fs::remove_file(&path).ok();
     }
 }
