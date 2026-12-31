@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-31
+
+- Ask before updating on interactive launches. Accept to run the new version
+  immediately or press Enter to use the current version.
+- Skip startup checks in pipelines and scripts with redirected input or output.
+
 ## [0.4.0] - 2026-12-31
 
 - Check for a newer native release in the background on every launch.

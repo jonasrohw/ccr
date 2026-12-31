@@ -91,15 +91,21 @@ The installer checks SHA-256 and the version before moving the binary into
 `~/.local/bin`. Add that directory to your PATH or pass `CCR_INSTALL_DIR=/path/to/bin`
 to `sh`.
 
-Starting with 0.4.0, each launch of the installed picker or a session command
-checks this fork's latest release in the background. The current command keeps
-running. Once the download passes its SHA-256 and version checks, the next
-launch uses the new binary. Offline or failed checks leave the installation
-alone. No session data is sent to GitHub.
+Starting with 0.4.1, the installed picker and session commands check this
+fork for a newer release before each interactive launch. When one is available,
+`ccr` shows both versions and asks `Update now? [y/N]`.
 
-Run `ccr update` for a foreground check with diagnostics, including when
-upgrading from 0.3.1. Set `CCR_NO_AUTO_UPDATE=1` to skip automatic checks.
-Help, version output and binaries in Cargo's build directory skip them too.
+- **Yes** downloads the version shown, verifies its SHA-256 and version, and
+  runs the same command with the new binary.
+- **No** or **Enter** continues with the installed version. The next interactive
+  launch checks again.
+
+Offline checks and failed downloads leave the current command usable. No
+session data is sent to GitHub. Pipes, redirected input or output, help,
+version output and Cargo's build directory skip the check.
+
+Use `ccr update` to install directly, including when upgrading from 0.3.1
+or 0.4.0. Set `CCR_NO_AUTO_UPDATE=1` to skip the startup check.
 
 To build this fork from a checkout, run `cargo install --locked --path .`.
 
@@ -210,7 +216,7 @@ it where its tool stored it (`~/.claude/projects/...`, `~/.codex/sessions/...`,
 | `CCR_BOOKMARKS_FILE`  | Override the `~/.ccr/bookmarks.json` location              |
 | `CCR_NICKNAMES_FILE`  | Override the `~/.ccr/nicknames.json` location              |
 | `CCR_INDEX_FILE`      | Override the `~/.ccr/index.db` location                    |
-| `CCR_NO_AUTO_UPDATE`  | Set to skip the background release check                  |
+| `CCR_NO_AUTO_UPDATE`  | Set to skip the startup release check and prompt          |
 
 ## How it works
 

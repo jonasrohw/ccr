@@ -10,6 +10,7 @@ mod nicknames;
 mod search;
 mod session;
 mod tui;
+mod update;
 mod util;
 
 use backends::{Backend, all, by_name, scan_all};
@@ -77,11 +78,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(unix)]
     if !matches!(cli.command, Some(Command::Update)) {
-        auto_update();
+        update::on_launch();
     }
     match cli.command {
         None => launch_picker(),
-        Some(Command::Update) => update(),
+        Some(Command::Update) => update::install().context("ccr update failed"),
         Some(Command::Resume { id, force }) => run_resume(&id, force),
         Some(Command::List) => run_list(),
         Some(Command::Path { id }) => run_path(&id),
@@ -89,47 +90,6 @@ fn main() -> Result<()> {
         Some(Command::Export { id, format }) => run_export(&id, format),
         Some(Command::Stats) => run_stats(),
     }
-}
-
-#[cfg(unix)]
-fn auto_update() {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    // Leave Cargo's build directory alone, including during integration tests.
-    if std::env::var_os("CCR_NO_AUTO_UPDATE").is_some()
-        || exe.with_file_name(".cargo-lock").exists()
-    {
-        return;
-    }
-    // Start the updater before dispatch so it outlives even a short pipeline.
-    if let Ok(mut child) = Command::new(exe)
-        .arg("update")
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        let _ = std::thread::Builder::new().spawn(move || child.wait());
-    }
-}
-
-fn update() -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let binary = std::fs::File::open(&exe)?;
-    binary.try_lock().context("could not lock ccr for update")?;
-    let status = std::process::Command::new("/bin/sh")
-        .args(["-c", include_str!("../install.sh"), "ccr update"])
-        .arg(exe)
-        .arg(env!("CARGO_PKG_VERSION"))
-        .status()
-        .context("could not start the ccr installer")?;
-    anyhow::ensure!(status.success(), "ccr update failed");
-    Ok(())
 }
 
 fn find_session_by_id(id: &str) -> Result<Session> {

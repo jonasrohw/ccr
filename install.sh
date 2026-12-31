@@ -20,17 +20,26 @@ install_ccr() {
         *) fail "unsupported architecture" ;;
     esac
 
-    # Read the redirect without downloading the release page on every launch.
-    url=$(curl -qfsSI --proto '=https' --max-time 5 -o /dev/null -w '%{redirect_url}' "$releases/latest")
-    tag=${url##*/}
-    [ "$url" = "$releases/tag/$tag" ] || fail "unexpected release URL"
+    # When the user says yes, install exactly the tag shown in the prompt.
+    tag=${3:-}
+    if [ -z "$tag" ] || [ "$tag" = --check ]; then
+        timeout=5
+        if [ "$tag" = --check ]; then timeout=2; fi
+        url=$(curl -qfsSI --proto '=https' --max-time "$timeout" -o /dev/null -w '%{redirect_url}' "$releases/latest")
+        tag=${url##*/}
+        [ "$url" = "$releases/tag/$tag" ] || fail "unexpected release URL"
+    fi
     case "$tag" in *[!v0-9.]*) fail "invalid release tag" ;; esac
     echo "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail "invalid release tag"
     if [ -n "$current" ]; then
         newest=$(printf '%s\n' "$current" "${tag#v}" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
         if [ "$newest" = "$current" ]; then
-            echo "ccr $current is up to date"
-            return
+            if [ "${3:-}" != --check ]; then echo "ccr $current is up to date"; fi
+            return 0
+        fi
+        if [ "${3:-}" = --check ]; then
+            echo "$tag"
+            return 0
         fi
     elif [ -e "$dest" ] || [ -L "$dest" ]; then
         fail "$dest already exists. Run ccr update or move it aside."

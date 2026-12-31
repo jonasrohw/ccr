@@ -20,13 +20,7 @@ case "$2" in
         echo "https://github.com/jonasrohw/ccr/releases/tag/v$VERSION" ;;
     */SHA256SUMS) cp "$FIXTURE/sums" "$2" ;;
     */ccr)
-        if [ -n "${WAIT_FOR_CLI:-}" ]; then
-            n=0
-            while [ ! -e "$FIXTURE/continue" ]; do
-                n=$((n + 1)); [ "$n" -lt 250 ] || exit 1
-                sleep 0.02
-            done
-        fi
+        echo "$VERSION" >> "$FIXTURE/downloads"
         cp "$FIXTURE/binary" "$2"; echo "${3##*/}" > "$FIXTURE/asset" ;;
     *) exit 1 ;;
 esac
@@ -36,6 +30,7 @@ printf '#!/bin/sh\necho "ccr 99.0.0"\n' > "$root/binary"
 case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; esac
 case "$(uname -m)" in arm64|aarch64) arch=arm64 ;; x86_64) arch=x86_64 ;; esac
 asset=ccr-$os-$arch
+export ASSET="$asset"
 hash=$(shasum -a 256 < "$root/binary")
 echo "${hash%% *}  $asset" > "$root/sums"
 sh install.sh
@@ -57,29 +52,87 @@ cmp "$root/installed" "$1"
 "$root/installed" update
 cmp "$root/installed" "$root/binary"
 
-wait_for() {
-    n=0
-    until "$@"; do
-        n=$((n + 1)); [ "$n" -lt 250 ] || exit 1
-        sleep 0.02
-    done
-}
-
+# A pipe must never be treated as consent or lose any of its input.
 cp "$1" "$root/installed"
 : > "$root/checks"
-"$root/installed" --help >/dev/null
-CCR_NO_AUTO_UPDATE=1 "$root/installed" stats > "$root/expected"
-# Even an empty picker that exits immediately should start a check.
-VERSION=offline "$root/installed" 2>"$root/error" && exit 1
-grep -q 'no sessions found' "$root/error"
-wait_for grep -qx offline "$root/checks"
+: > "$root/downloads"
+printf 'yes\n' | "$root/installed" stats > "$root/out" 2> "$root/err"
+grep -q 'Total: 0 sessions' "$root/out"
+test ! -s "$root/err"
+test ! -s "$root/checks"
 cmp "$root/installed" "$1"
 
-# A slow download must neither block a pipeline nor change its output.
-WAIT_FOR_CLI=1 "$root/installed" stats > "$root/out" 2> "$root/err"
-cmp "$root/expected" "$root/out"
-test ! -s "$root/err"
-cmp "$root/installed" "$1"
-touch "$root/continue"
-wait_for cmp -s "$root/installed" "$root/binary"
-test "$(cat "$root/checks")" = "$(printf 'offline\n99.0.0')"
+# Exercise the real terminal path before replacing the test executable.
+python3 - "${version#ccr }" <<'PY'
+import hashlib
+import os
+import pty
+import select
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(os.environ["FIXTURE"])
+exe = root / "installed"
+original = exe.read_bytes()
+current = sys.argv[1]
+normal = ["stats"]
+report = "Total: 0 sessions"
+
+
+def launch(args, reply=None, *, version="99.0.0", checked=True, status=0, **env):
+    checks = root / "checks"
+    checks.write_text("")
+    master, slave = pty.openpty()
+    try:
+        if reply is not None:
+            os.write(master, (reply + "\n").encode())
+        proc = subprocess.run(
+            [exe, *args], stdin=slave, stdout=slave, stderr=slave, timeout=10,
+            env=dict(os.environ, VERSION=version, NO_COLOR="1", **env),
+        )
+        output = b""
+        while select.select([master], [], [], 0)[0]:
+            output += os.read(master, 8192)
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert proc.returncode == status, (proc.returncode, output)
+    assert checks.read_text().splitlines() == ([version] if checked else []), output
+    return output.decode()
+
+
+for flag in ("--version", "--help"):
+    launch([flag], checked=False)
+assert report in launch(normal, checked=False, CCR_NO_AUTO_UPDATE="1")
+for version in (current, "0.0.1", "offline", "99.0.0-rc"):
+    out = launch(normal, version=version)
+    assert report in out and "Update now?" not in out, out
+
+out = launch([], "n", status=1)
+assert "no sessions found" in out and "Update now?" in out, out
+for answer in ("n", "No", "", "maybe\nn"):
+    out = launch(normal, answer)
+    assert f"v{current} → v99.0.0" in out and out.index("Update now?") < out.index(report), out
+    assert exe.read_bytes() == original
+assert not (root / "downloads").read_text()
+
+# An accepted but corrupt download must fall back to the original command.
+binary = root / "binary"
+binary.write_text("corrupt")
+out = launch(normal, "y")
+assert "Update failed" in out and report in out and exe.read_bytes() == original, out
+
+# A successful update immediately runs the requested command with the same arguments.
+binary.write_text("""#!/bin/sh
+if [ "$1" = --version ]; then echo "ccr 99.0.0"; exit 0; fi
+printf 'new command'
+printf ' <%s>' "$@"
+exit 23
+""")
+digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+(root / "sums").write_text(f"{digest}  {os.environ['ASSET']}\n")
+out = launch(["resume", "id with spaces", "--force"], "YES", status=23)
+assert "new command <resume> <id with spaces> <--force>" in out, out
+assert exe.read_bytes() == binary.read_bytes()
+PY
