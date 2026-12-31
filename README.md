@@ -89,7 +89,17 @@ curl -fsSL https://github.com/jonasrohw/ccr/releases/latest/download/install.sh 
 
 The installer checks SHA-256 and the version before moving the binary into
 `~/.local/bin`. Add that directory to your PATH or pass `CCR_INSTALL_DIR=/path/to/bin`
-to `sh`. Run `ccr update` to update the running executable in place.
+to `sh`.
+
+Starting with 0.4.0, each launch of the installed picker or a session command
+checks this fork's latest release in the background. The current command keeps
+running. Once the download passes its SHA-256 and version checks, the next
+launch uses the new binary. Offline or failed checks leave the installation
+alone. No session data is sent to GitHub.
+
+Run `ccr update` for a foreground check with diagnostics, including when
+upgrading from 0.3.1. Set `CCR_NO_AUTO_UPDATE=1` to skip automatic checks.
+Help, version output and binaries in Cargo's build directory skip them too.
 
 To build this fork from a checkout, run `cargo install --locked --path .`.
 
@@ -200,6 +210,7 @@ it where its tool stored it (`~/.claude/projects/...`, `~/.codex/sessions/...`,
 | `CCR_BOOKMARKS_FILE`  | Override the `~/.ccr/bookmarks.json` location              |
 | `CCR_NICKNAMES_FILE`  | Override the `~/.ccr/nicknames.json` location              |
 | `CCR_INDEX_FILE`      | Override the `~/.ccr/index.db` location                    |
+| `CCR_NO_AUTO_UPDATE`  | Set to skip the background release check                  |
 
 ## How it works
 
@@ -238,8 +249,8 @@ For each session `ccr` extracts:
 - first prompt and the last 12 turns, rendered in the right pane (as many as fit,
   newest always visible)
 
-Read-only at rest. `ccr` never touches your session files. The only state it
-writes is `~/.ccr/bookmarks.json` (when you press `b`), `~/.ccr/nicknames.json`
+`ccr` never modifies your session files. It stores local session data in
+`~/.ccr/bookmarks.json` (when you press `b`), `~/.ccr/nicknames.json`
 (when you press `n`), and `~/.ccr/index.db`. The index holds a copy of your
 conversation text, readable only by you. Sessions you delete leave it on the next
 launch, and the file itself can be deleted at any time.

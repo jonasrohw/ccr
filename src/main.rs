@@ -75,6 +75,10 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(unix)]
+    if !matches!(cli.command, Some(Command::Update)) {
+        auto_update();
+    }
     match cli.command {
         None => launch_picker(),
         Some(Command::Update) => update(),
@@ -87,10 +91,40 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn auto_update() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // Leave Cargo's build directory alone, including during integration tests.
+    if std::env::var_os("CCR_NO_AUTO_UPDATE").is_some()
+        || exe.with_file_name(".cargo-lock").exists()
+    {
+        return;
+    }
+    // Start the updater before dispatch so it outlives even a short pipeline.
+    if let Ok(mut child) = Command::new(exe)
+        .arg("update")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = std::thread::Builder::new().spawn(move || child.wait());
+    }
+}
+
 fn update() -> Result<()> {
-    let status = std::process::Command::new("sh")
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let binary = std::fs::File::open(&exe)?;
+    binary.try_lock().context("could not lock ccr for update")?;
+    let status = std::process::Command::new("/bin/sh")
         .args(["-c", include_str!("../install.sh"), "ccr update"])
-        .arg(std::env::current_exe()?.canonicalize()?)
+        .arg(exe)
         .arg(env!("CARGO_PKG_VERSION"))
         .status()
         .context("could not start the ccr installer")?;

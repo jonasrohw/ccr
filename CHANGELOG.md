@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+- Check for a newer native release in the background on every launch.
+- Cache searchable conversation text locally and show the initial prompt in the preview.
+
 ## [0.2.6] - 2026-07-06
 
 ### Bug Fixes
